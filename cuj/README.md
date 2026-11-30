@@ -21,6 +21,7 @@ For enduring system invariants and architectural decisions backing these journey
 | [CUJ-11](./CUJ-11-history-back-forward-navigation.md) | Mobile Back & Forward History Navigation, Sheet Dismissal & Recording Exit Guard | P0 | [`e2e/cuj-11-history-back-forward-navigation.spec.ts`](../e2e/cuj-11-history-back-forward-navigation.spec.ts) |
 | [CUJ-12](./CUJ-12-import-custom-audio.md) | Import Custom Audio Files & Rescan Book Folder in Google Drive | P1 | [`e2e/cuj-12-import-custom-audio.spec.ts`](../e2e/cuj-12-import-custom-audio.spec.ts) |
 | [CUJ-13](./CUJ-13-yoto-myo-upload.md) | Send & Update Audiobook on Yoto Make Your Own (MYO) | P1 | [`e2e/cuj-13-yoto-myo-upload.spec.ts`](../e2e/cuj-13-yoto-myo-upload.spec.ts) |
+| [CUJ-14](./CUJ-14-merge-duplicate-books.md) | Duplicate Book Prevention & Long-Press Merge Books | P1 | [`e2e/cuj-14-merge-duplicate-books.spec.ts`](../e2e/cuj-14-merge-duplicate-books.spec.ts) |
 
 ## Running All CUJ E2E Tests
 

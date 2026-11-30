@@ -1,6 +1,7 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
   ActiveDraft,
+  BookMergeRedirect,
   BookProject,
   DraftChunkRecord,
   PlaybackProgress,
@@ -9,7 +10,7 @@ import type {
 import { blobToArrayBuffer } from '../utils/blob';
 
 const DB_NAME = 'storytape-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 interface StoredBinaryRecord {
   buffer: ArrayBuffer;
@@ -91,6 +92,10 @@ interface StoryTapeDBSchema extends DBSchema {
     value: DraftChunkRecord;
     indexes: { 'by-draft': string };
   };
+  bookMerges: {
+    key: string;
+    value: BookMergeRedirect;
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<StoryTapeDBSchema>> | null = null;
@@ -128,6 +133,9 @@ export function getDb(): Promise<IDBPDatabase<StoryTapeDBSchema>> {
         if (!db.objectStoreNames.contains('draftChunks')) {
           const store = db.createObjectStore('draftChunks', { keyPath: 'key' });
           store.createIndex('by-draft', 'draftId');
+        }
+        if (!db.objectStoreNames.contains('bookMerges')) {
+          db.createObjectStore('bookMerges', { keyPath: 'secondaryProjectId' });
         }
       },
     });
@@ -512,3 +520,39 @@ export async function deleteDraft(draftId: string): Promise<void> {
   }
   await tx.done;
 }
+
+// ============================================================================
+// Book Merge Redirect Tombstones (Zero-Resurrection Multi-Device Convergence)
+// ============================================================================
+
+export async function listBookMergeRedirects(): Promise<BookMergeRedirect[]> {
+  const db = await getDb();
+  return db.getAll('bookMerges');
+}
+
+export async function getBookMergeRedirect(
+  secondaryProjectId: string,
+): Promise<BookMergeRedirect | undefined> {
+  const db = await getDb();
+  return db.get('bookMerges', secondaryProjectId);
+}
+
+export async function putBookMergeRedirect(
+  redirect: BookMergeRedirect,
+): Promise<void> {
+  const db = await getDb();
+  await db.put('bookMerges', redirect);
+}
+
+export async function putBookMergeRedirects(
+  redirects: BookMergeRedirect[],
+): Promise<void> {
+  if (redirects.length === 0) return;
+  const db = await getDb();
+  const tx = db.transaction('bookMerges', 'readwrite');
+  for (const redirect of redirects) {
+    await tx.store.put(redirect);
+  }
+  await tx.done;
+}
+

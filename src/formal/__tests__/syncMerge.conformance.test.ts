@@ -28,7 +28,12 @@ import {
   putRecording,
   resetDbConnectionForTests,
 } from '../../storage/db';
+import {
+  mergeRedirectMaps,
+  resolveCanonicalProjectId,
+} from '../../storage/bookMerge';
 import type {
+  BookMergeRedirect,
   BookProject,
   DriveProjectMetadataFile,
   Recording,
@@ -452,4 +457,71 @@ describe('Tier 1 Formal Proofs: Multi-User Drive Sync CRDT & Access-Role Safety'
     // Local project must have been downgraded to 'reader'
     expect((await getProject('book-ro'))?.accessRole).toBe('reader');
   });
+
+  it('proves production mergeRedirectMaps forms an exhaustive Join-Semilattice and resolveCanonicalProjectId converges even across concurrent opposite-direction cycles', () => {
+    const slotVariants: Array<BookMergeRedirect | undefined> = [
+      undefined,
+      { secondaryProjectId: 'b1', intoProjectId: 'b2', mergedAt: 100 },
+      {
+        secondaryProjectId: 'b1',
+        intoProjectId: 'b2',
+        mergedAt: 100,
+        secondaryDriveFolderId: 'f-1',
+      },
+      {
+        secondaryProjectId: 'b1',
+        intoProjectId: 'b2',
+        mergedAt: 100,
+        secondaryDriveFolderId: 'f-2',
+      },
+      { secondaryProjectId: 'b1', intoProjectId: 'b3', mergedAt: 100 },
+      { secondaryProjectId: 'b1', intoProjectId: 'b2', mergedAt: 200 },
+      { secondaryProjectId: 'b1', intoProjectId: 'b3', mergedAt: 200 },
+    ];
+
+    const domain: Array<Record<string, BookMergeRedirect>> = slotVariants.map(
+      (entry): Record<string, BookMergeRedirect> => (entry ? { b1: entry } : {}),
+    );
+
+    const eq = (
+      a: Record<string, BookMergeRedirect>,
+      b: Record<string, BookMergeRedirect>,
+    ) => JSON.stringify(a) === JSON.stringify(b);
+
+    const result = verifyJoinSemilattice(
+      'BookMergeRedirectCRDT',
+      domain,
+      mergeRedirectMaps,
+      eq,
+    );
+    expect(result.idempotence.casesChecked).toBe(domain.length);
+    expect(result.commutativity.casesChecked).toBe(domain.length ** 2);
+    expect(result.associativity.casesChecked).toBe(domain.length ** 3);
+
+    // Transitive chain convergence: b3 -> b2 -> b1 resolves to b1
+    const chain = mergeRedirectMaps(
+      { b3: { secondaryProjectId: 'b3', intoProjectId: 'b2', mergedAt: 100 } },
+      { b2: { secondaryProjectId: 'b2', intoProjectId: 'b1', mergedAt: 200 } },
+    );
+    expect(resolveCanonicalProjectId('b3', chain)).toBe('b1');
+    expect(resolveCanonicalProjectId('b2', chain)).toBe('b1');
+    expect(resolveCanonicalProjectId('b1', chain)).toBe('b1');
+
+    // Concurrent opposite-direction offline merges (b1 -> b2 on Device A, b2 -> b1 on Device B)
+    // MUST converge identically on BOTH devices to the deterministic canonical winner ('b1')!
+    const deviceA = {
+      b1: { secondaryProjectId: 'b1', intoProjectId: 'b2', mergedAt: 100 },
+    };
+    const deviceB = {
+      b2: { secondaryProjectId: 'b2', intoProjectId: 'b1', mergedAt: 150 },
+    };
+    const aThenB = mergeRedirectMaps(deviceA, deviceB);
+    const bThenA = mergeRedirectMaps(deviceB, deviceA);
+    expect(aThenB).toEqual(bThenA);
+    expect(resolveCanonicalProjectId('b1', aThenB)).toBe('b1');
+    expect(resolveCanonicalProjectId('b2', aThenB)).toBe('b1');
+    expect(resolveCanonicalProjectId('b1', bThenA)).toBe('b1');
+    expect(resolveCanonicalProjectId('b2', bThenA)).toBe('b1');
+  });
 });
+

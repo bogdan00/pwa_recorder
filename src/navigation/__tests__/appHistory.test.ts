@@ -6,10 +6,10 @@ import {
   serializeRoute,
 } from '../appHistory';
 
-/** Flush jsdom's async history.go/back/forward popstate queue. */
+/** Flush jsdom's async history.go/back/forward popstate queue reliably under CPU contention. */
 async function flushHistoryQueue(): Promise<void> {
   await new Promise<void>((resolve) => {
-    setTimeout(resolve, 15);
+    setTimeout(() => setTimeout(resolve, 10), 40);
   });
 }
 
@@ -298,4 +298,34 @@ describe('AppHistoryController (ADR-12)', () => {
       projectId: 'book-42',
     });
   });
+
+  it('pushes, dismisses, and replaces the merge-books overlay into the merged primary book cleanly', async () => {
+    controller = new AppHistoryController();
+    controller.openOverlay({
+      kind: 'merge-books',
+      primaryProjectId: 'book-a',
+      secondaryProjectId: 'book-b',
+    });
+    await flushHistoryQueue();
+
+    expect(controller.getSnapshot().overlays).toEqual([
+      { kind: 'merge-books', primaryProjectId: 'book-a', secondaryProjectId: 'book-b' },
+    ]);
+
+    // Confirming merge replaces overlay entry straight with primary book route so Back returns to Library
+    controller.replace({ view: 'book', projectId: 'book-a' }, []);
+    await flushHistoryQueue();
+    expect(controller.getSnapshot().route).toEqual({
+      view: 'book',
+      projectId: 'book-a',
+    });
+    expect(controller.getSnapshot().overlays).toEqual([]);
+    expect(controller.getSnapshot().index).toBe(1);
+
+    window.history.back();
+    await flushHistoryQueue();
+    expect(controller.getSnapshot().route).toEqual({ view: 'library' });
+    expect(controller.getSnapshot().index).toBe(0);
+  });
 });
+

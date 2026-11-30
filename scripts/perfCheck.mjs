@@ -514,7 +514,7 @@ async function runProfile({ baseUrl, wavPath, profile }) {
     const probeAndAudio = await page.evaluate(async () => {
       const readDraft = async () => {
         const db = await new Promise((resolve, reject) => {
-          const req = indexedDB.open('storytape-db', 2);
+          const req = indexedDB.open('storytape-db');
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         });

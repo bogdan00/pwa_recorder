@@ -185,12 +185,34 @@ export interface Recording {
   yotoTranscodedSha256?: string;
   yotoSourceFingerprint?: string;
   yotoTranscodedMeta?: YotoTranscodedMeta;
+  /** Device-local marker set when a Drive-hosted chapter is merged from another book and needs server-side copy into the primary book's Drive folder. */
+  pendingDriveCopyFromFileId?: string;
   driveFileId?: string;
   driveFileName?: string;
   syncStatus: SyncStatus;
   syncError?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface BookMergeRedirect {
+  secondaryProjectId: string;
+  intoProjectId: string;
+  mergedAt: number;
+  secondaryDriveFolderId?: string;
+}
+
+export interface DriveLibraryManifestFile {
+  schemaVersion: 1;
+  updatedAt: number;
+  mergedProjects: Record<
+    string,
+    {
+      intoProjectId: string;
+      mergedAt: number;
+      secondaryDriveFolderId?: string;
+    }
+  >;
 }
 
 export interface PlaybackProgress {

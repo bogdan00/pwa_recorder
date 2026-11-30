@@ -23,14 +23,20 @@ StoryTape separates **what users experience** ([`cuj/`](./cuj/README.md)) from *
    - Never stop at patching a single symptom. On **every** task, explicitly ask and act on:
      - **CUJs (`cuj/`)**: Does user-visible behavior, telemetry, or an edge case need updated acceptance criteria?
      - **ADRs (`adr/`)**: Did we introduce, tighten, or supersede a system invariant or architectural contract?
-     - **Formal Verification (`src/formal/`)**: Does this change touch state-machine transitions, async cancellation, CRDT/merge rules, bounded numeric/DSP invariants, or safety/non-interference guards that should be proven via Tier 1 BFS + `verifyConformance` and/or Tier 2 Z3 SMT?
+     - **Formal Verification (`src/formal/`)**: Does this change touch state-machine transitions, async cancellation, CRDT/merge rules (including library-level multi-book redirects), bounded numeric/DSP invariants, or safety/non-interference guards that should be proven via Tier 1 BFS + `verifyConformance` and/or Tier 2 Z3 SMT?
+     - **Schema-Evolution & Cross-Feature Non-Interference (`src/__tests__/modelFieldPreservation.test.ts`)**: Whenever adding or changing ANY field on `BookProject`, `Recording`, or another persisted model in `src/types/models.ts`:
+       1. **Never manually reconstruct existing persisted entities field-by-field** — always spread `...existing` (or use a pure patch builder like `buildSavedBookProject`) so existing and future fields can never be silently dropped.
+       2. Update the compile-time-enforced `Required<BookProject>` / `Required<Recording>` sentinel fixtures in `src/__tests__/modelFieldPreservation.test.ts` (enforced by `repoInvariants.test.ts`) and verify the field survives **every cross-feature lifecycle transition** (Book Edit, Drive Pull remote-wins & local-wins, Chapter Rename/Reorder, Book Merge, Yoto Upload).
+     - **Cache-Key Invariance**: Content-addressed caches (e.g., `yotoSourceFingerprint`) MUST key strictly on immutable content attributes (never mutable metadata timestamps like `updatedAt`), and unit tests MUST exercise metadata-only edits (rename, reorder, merge, remote pull) rather than only happy-path appends.
+     - **Adversarial Multi-Device Sync Testing**: Drive/sync unit tests and E2E specs MUST test adversarial multi-device scenarios — same-title different-ID folder collisions, stale devices holding deleted/merged books + unsynced offline chapters, and read-only Listener non-interference — not just single-device happy paths.
      - **Unit, DSP, E2E & Perf Gates (`src/**/__tests__/`, `e2e/`, `scripts/perfCheck.mjs`)**: What automated regression test or perf/audio-integrity guard will permanently prevent this *entire class of bugs* and catch unexpected side effects before they ever reach `main`?
 3. **Write or update automated E2E coverage for every CUJ.**
    - Every CUJ must have a matching Playwright spec under `e2e/cuj-XX-<slug>.spec.ts` exercising the production bundle (`/pwa_recorder/`) at mobile phone viewport (`390×844` @ 2x DPR, touch enabled).
+   - Multi-entity E2E mocks (such as Google Drive multipart `project.json` uploads) must key mock state by entity/file ID rather than a single shared variable so multi-book sync flows can never cross-clobber in test harnesses.
 4. **Fix defects in application code, never weaken tests.**
    - If an E2E test, formal proof, or perf gate uncovers a race condition, stale state, UI glitch, or sync defect, fix the underlying app code and keep the assertion strict.
 5. **Update unit tests alongside domain changes.**
-   - Pure logic (audio timeline, DSP/AGC/quality heuristics, encoding, Drive sync merge, share link parsing, IndexedDB storage, PWA install prompt) belongs under `src/**/__tests__/*.test.ts(x)` and runs via Vitest.
+   - Pure logic (audio timeline, DSP/AGC/quality heuristics, encoding, Drive sync merge, book merge & duplicate detection, share link parsing, IndexedDB storage, Yoto upload, PWA install prompt) belongs under `src/**/__tests__/*.test.ts(x)` and runs via Vitest.
 
 ---
 

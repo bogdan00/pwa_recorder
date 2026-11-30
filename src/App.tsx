@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   BookProject,
@@ -46,6 +46,15 @@ import {
   BookEditorSheet,
   type BookFormSubmission,
 } from './components/BookEditorSheet';
+import {
+  MergeBooksSheet,
+  type MergeBooksSubmission,
+} from './components/MergeBooksSheet';
+import {
+  buildSavedBookProject,
+  mergeBooksLocally,
+  pickDefaultPrimaryBook,
+} from './storage/bookMerge';
 import { AudioPlayerSheet } from './components/AudioPlayerSheet';
 import {
   ConfirmProvider,
@@ -160,6 +169,31 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   const editingBook = bookEditorOverlay?.projectId
     ? (projects.find((p) => p.id === bookEditorOverlay.projectId) ?? null)
     : null;
+  const mergeBooksOverlay =
+    overlays.find(
+      (
+        o,
+      ): o is {
+        kind: 'merge-books';
+        primaryProjectId: string;
+        secondaryProjectId: string;
+      } => o.kind === 'merge-books',
+    ) ?? null;
+  const mergePrimaryBook = mergeBooksOverlay
+    ? (projects.find((p) => p.id === mergeBooksOverlay.primaryProjectId) ?? null)
+    : null;
+  const mergeSecondaryBook = mergeBooksOverlay
+    ? (projects.find((p) => p.id === mergeBooksOverlay.secondaryProjectId) ?? null)
+    : null;
+  const mergeBooksOpen =
+    mergePrimaryBook !== null && mergeSecondaryBook !== null;
+  const chapterCountsByProject = useMemo(() => {
+    const map = new Map<string, number>();
+    recordingsByProject.forEach((recs, projectId) => {
+      map.set(projectId, recs.length);
+    });
+    return map;
+  }, [recordingsByProject]);
   const importAudioOverlay =
     overlays.find(
       (o): o is { kind: 'import-audio'; projectId: string } =>
@@ -393,31 +427,20 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     const canAutoSync = canAutoSyncDrive();
     const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
 
-    const savedProject: BookProject = {
+    const savedProject = buildSavedBookProject(editingBook, {
       id,
       title: data.title,
       author: data.author,
-      narrator: '',
-      dedicatedTo: '',
       description: data.description,
-      language: '',
-      tags: [],
       coverColor: data.coverColor,
       hasCover,
       coverMimeType,
       coverUpdatedAt,
-      driveFolderId: editingBook?.driveFolderId,
-      driveMetadataFileId: editingBook?.driveMetadataFileId,
-      driveCoverFileId:
-        data.coverChange === 'remove' ? undefined : editingBook?.driveCoverFileId,
-      isShared: editingBook?.isShared ?? settings.driveLibraryMode === 'shared',
-      accessRole: editingBook?.accessRole ?? 'owner',
-      importedFrom: editingBook?.importedFrom,
-      deletedRecordingIds: editingBook?.deletedRecordingIds,
-      syncStatus: hasLinkedDrive ? 'pending_upload' : 'local_only',
-      createdAt: editingBook?.createdAt ?? now,
-      updatedAt: now,
-    };
+      coverRemoved: data.coverChange === 'remove',
+      isSharedLibrary: settings.driveLibraryMode === 'shared',
+      hasLinkedDrive,
+      now,
+    });
 
     await putProject(savedProject);
 
@@ -446,6 +469,76 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     await reloadData();
     unwindToRoute({ view: 'library' });
     showToast('Book removed from device');
+  };
+
+  const handleOpenMergeBooks = (projectIdA: string, projectIdB: string) => {
+    const bookA = projects.find((p) => p.id === projectIdA);
+    const bookB = projects.find((p) => p.id === projectIdB);
+    if (!bookA || !bookB) return;
+    const countA = recordingsByProject.get(bookA.id)?.length ?? 0;
+    const countB = recordingsByProject.get(bookB.id)?.length ?? 0;
+    const { primary, secondary } = pickDefaultPrimaryBook(
+      bookA,
+      countA,
+      bookB,
+      countB,
+    );
+    openOverlay({
+      kind: 'merge-books',
+      primaryProjectId: primary.id,
+      secondaryProjectId: secondary.id,
+    });
+  };
+
+  const handleConfirmMergeBooks = async (submission: MergeBooksSubmission) => {
+    const primaryBefore = projects.find((p) => p.id === submission.primaryId);
+    const secondaryBefore = projects.find((p) => p.id === submission.secondaryId);
+    const canAutoSync = canAutoSyncDrive();
+    const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
+
+    if (player.project?.id === submission.secondaryId) {
+      player.closePlayer();
+    }
+
+    const res = await mergeBooksLocally(
+      submission.primaryId,
+      submission.secondaryId,
+      {
+        chapterOrder: submission.chapterOrder,
+        coverSource: submission.coverSource,
+        yotoLinkSource: submission.yotoLinkSource,
+        hasLinkedDrive,
+      },
+    );
+
+    await reloadData();
+    if (player.project?.id === submission.primaryId) {
+      await player.refreshChaptersForProject(submission.primaryId);
+    }
+
+    // Replace the merge overlay history entry with the surviving primary book route
+    // so Back returns directly to Library without revisiting the absorbed book.
+    replace({ view: 'book', projectId: res.primaryProject.id }, []);
+
+    const message =
+      primaryBefore && secondaryBefore
+        ? `Merged "${secondaryBefore.title}" into "${primaryBefore.title}"`
+        : 'Books merged';
+    if (!canAutoSync && googleAuth.getState().wasConnected) {
+      showToast(message, 'Reconnect & Sync', () =>
+        drive.handleConnectDrive({
+          skipAutoSync: true,
+          onConnected: () =>
+            drive.handleSyncMergedBook(res.primaryProject.id, false),
+        }),
+      );
+    } else {
+      showToast(message);
+    }
+
+    if (canAutoSync) {
+      void drive.handleSyncMergedBook(res.primaryProject.id, true);
+    }
   };
 
   // Recording saved from Recording Studio
@@ -984,6 +1077,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
           onInstallApp={handleInstallApp}
           onDismissInstallBanner={() => pwaInstallController.dismissBanner()}
           onOpenBook={(projectId) => navigate({ view: 'book', projectId })}
+          onMergeBooks={handleOpenMergeBooks}
           onNewBook={() => openOverlay({ kind: 'book-editor', projectId: null })}
           onOpenThemeSwitcher={() => openOverlay({ kind: 'theme' })}
           onOpenSettings={openSettings}
@@ -1052,9 +1146,25 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
       <BookEditorSheet
         open={bookEditorOpen}
         initialProject={editingBook}
+        existingProjects={projects}
+        chapterCountsByProject={chapterCountsByProject}
+        onOpenExistingBook={(projectId) =>
+          replace({ view: 'book', projectId }, [])
+        }
         onClose={() => closeOverlay('book-editor')}
         onSave={handleSaveBook}
         onDelete={editingBook ? handleDeleteBook : undefined}
+      />
+
+      {/* Merge Duplicate Books Review Sheet */}
+      <MergeBooksSheet
+        open={mergeBooksOpen}
+        initialPrimary={mergePrimaryBook}
+        initialSecondary={mergeSecondaryBook}
+        recordingsByProject={recordingsByProject}
+        drafts={drafts}
+        onClose={() => closeOverlay('merge-books')}
+        onConfirmMerge={handleConfirmMergeBooks}
       />
 
       {/* Import Custom Audio Files Sheet */}

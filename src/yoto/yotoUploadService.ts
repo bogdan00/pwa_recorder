@@ -84,17 +84,26 @@ export function buildChapterYotoFingerprint(
   recording: Recording,
   loudnorm = false,
 ): string {
-  return `${recording.id}:${recording.fileSizeBytes}:${recording.durationMs}:${recording.extension}:${recording.updatedAt}:ln=${loudnorm ? 1 : 0}`;
+  return `${recording.id}:${recording.fileSizeBytes}:${recording.durationMs}:${recording.extension}:ln=${loudnorm ? 1 : 0}`;
 }
 
 export function isChapterCachedForYoto(
   recording: Recording,
   loudnorm = false,
 ): boolean {
-  return Boolean(
-    recording.yotoTranscodedSha256 &&
-      recording.yotoSourceFingerprint ===
-        buildChapterYotoFingerprint(recording, loudnorm),
+  if (!recording.yotoTranscodedSha256 || !recording.yotoSourceFingerprint) {
+    return false;
+  }
+  const contentFingerprint = buildChapterYotoFingerprint(recording, loudnorm);
+  if (recording.yotoSourceFingerprint === contentFingerprint) {
+    return true;
+  }
+  // Backward-compatible match for legacy fingerprints stored prior to removing mutable `updatedAt`
+  const legacyPrefix = `${recording.id}:${recording.fileSizeBytes}:${recording.durationMs}:${recording.extension}:`;
+  const legacySuffix = `:ln=${loudnorm ? 1 : 0}`;
+  return (
+    recording.yotoSourceFingerprint.startsWith(legacyPrefix) &&
+    recording.yotoSourceFingerprint.endsWith(legacySuffix)
   );
 }
 

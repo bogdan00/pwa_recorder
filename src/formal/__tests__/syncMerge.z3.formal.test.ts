@@ -15,11 +15,14 @@ import {
   chapterSlotEqIr,
   joinChapterSlotIr,
   joinLwwIr,
+  joinRedirectSlotIr,
   lwwEqIr,
+  redirectSlotEqIr,
   resolveAccessRoleIr,
   validChapterSlotIr,
   type ChapterSlotIr,
   type LwwIr,
+  type RedirectSlotIr,
 } from '../specs/syncMergeSpec';
 
 function lwwVars(prefix: string): LwwIr {
@@ -268,4 +271,85 @@ describe('Tier 2 Z3 SMT Proofs: Multi-User Drive Sync CRDT & Non-Interference (C
     );
     expect(res.status).toBe('proved');
   });
+
+  it('proves ∀ redirect slots: shared joinRedirectSlotIr satisfies Idempotence, Commutativity, Associativity & Zero-Resurrection Permanence', async () => {
+    const redirectVars = (prefix: string): RedirectSlotIr => ({
+      merged: E.boolVar(`${prefix}_merged`),
+      ver: lwwVars(`${prefix}_v`),
+    });
+    const bindRedirects = (
+      ctx: Z3Context,
+      prefixes: readonly string[],
+    ): Z3VarEnv => {
+      const ints: Record<string, ReturnType<Z3Context['Int']['const']>> = {};
+      const bools: Record<string, ReturnType<Z3Context['Bool']['const']>> = {};
+      for (const p of prefixes) {
+        bools[`${p}_merged`] = ctx.Bool.const(`${p}_merged`);
+        ints[`${p}_v_t`] = ctx.Int.const(`${p}_v_t`);
+        ints[`${p}_v_r`] = ctx.Int.const(`${p}_v_r`);
+      }
+      return { ints, bools };
+    };
+
+    const a = redirectVars('RA');
+    const b = redirectVars('RB');
+    const c = redirectVars('RC');
+    const ab = joinRedirectSlotIr(a, b);
+
+    const permanence = await proveTheorem(
+      'Book Merge Redirect Permanence (Zero Resurrection): (a.merged ∨ b.merged) ⇒ join(a, b).merged',
+      z3,
+      (ctx) => ({
+        conclusion: compileBoolToZ3(
+          ctx,
+          E.implies(E.or(a.merged, b.merged), ab.merged),
+          bindRedirects(ctx, ['RA', 'RB']),
+        ),
+      }),
+    );
+    expect(permanence.status).toBe('proved');
+
+    const idem = await proveTheorem(
+      'Book Merge Redirect Idempotence: ∀ a. join(a, a) = a',
+      z3,
+      (ctx) => ({
+        conclusion: compileBoolToZ3(
+          ctx,
+          redirectSlotEqIr(joinRedirectSlotIr(a, a), a),
+          bindRedirects(ctx, ['RA']),
+        ),
+      }),
+    );
+    expect(idem.status).toBe('proved');
+
+    const comm = await proveTheorem(
+      'Book Merge Redirect Commutativity: ∀ a, b. join(a, b) = join(b, a)',
+      z3,
+      (ctx) => ({
+        conclusion: compileBoolToZ3(
+          ctx,
+          redirectSlotEqIr(ab, joinRedirectSlotIr(b, a)),
+          bindRedirects(ctx, ['RA', 'RB']),
+        ),
+      }),
+    );
+    expect(comm.status).toBe('proved');
+
+    const assoc = await proveTheorem(
+      'Book Merge Redirect Associativity: ∀ a, b, c. join(join(a, b), c) = join(a, join(b, c))',
+      z3,
+      (ctx) => ({
+        conclusion: compileBoolToZ3(
+          ctx,
+          redirectSlotEqIr(
+            joinRedirectSlotIr(ab, c),
+            joinRedirectSlotIr(a, joinRedirectSlotIr(b, c)),
+          ),
+          bindRedirects(ctx, ['RA', 'RB', 'RC']),
+        ),
+      }),
+    );
+    expect(assoc.status).toBe('proved');
+  });
 });
+

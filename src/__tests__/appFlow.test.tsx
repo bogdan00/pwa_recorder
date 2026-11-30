@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
-import { resetDbConnectionForTests } from '../storage/db';
+import { getProject, putProject, resetDbConnectionForTests } from '../storage/db';
 import { resetCapabilitiesCacheForTests } from '../audio/qualityPresets';
 import {
   RecordingEngine,
@@ -291,5 +291,52 @@ describe('StoryTape end-to-end UI workflows', () => {
 
     fireEvent.change(searchInput, { target: { value: 'Nonexistent Story' } });
     expect(await screen.findByText('No Matching Books')).toBeInTheDocument();
+  }, 15_000);
+
+  it('preserves yotoCardId and yotoLastSyncedAt when editing book metadata', async () => {
+    const user = userEvent.setup();
+    await putProject({
+      id: 'book-yoto-keep',
+      title: 'The Gruffalo',
+      author: 'Julia Donaldson',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#9E4736',
+      hasCover: false,
+      yotoCardId: 'YOTO-CARD-42',
+      yotoLastSyncedAt: 1700000000000,
+      syncStatus: 'local_only',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    render(<App engineFactory={(pid) => new FakeRecordingEngine(pid)} />);
+
+    const card = await screen.findByTestId('book-card-book-yoto-keep');
+    await user.click(card);
+
+    expect(await screen.findByTestId('book-yoto-linked-badge')).toHaveTextContent(
+      'Yoto · YOTO-CARD-42',
+    );
+
+    await user.click(screen.getByRole('button', { name: /^edit$/i }));
+    const titleInput = await screen.findByLabelText(/book title/i);
+    await user.clear(titleInput);
+    await user.type(titleInput, 'The Gruffalo (Revised)');
+    await user.click(screen.getByRole('button', { name: /^save changes$/i }));
+
+    await waitFor(async () => {
+      const updated = await getProject('book-yoto-keep');
+      expect(updated?.title).toBe('The Gruffalo (Revised)');
+      expect(updated?.yotoCardId).toBe('YOTO-CARD-42');
+      expect(updated?.yotoLastSyncedAt).toBe(1700000000000);
+    });
+    expect(screen.getByTestId('book-yoto-linked-badge')).toHaveTextContent(
+      'Yoto · YOTO-CARD-42',
+    );
   });
 });
+

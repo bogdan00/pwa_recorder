@@ -309,5 +309,50 @@ describe('yotoUploadService', () => {
     expect(updateBody.content.chapters[1].display.icon16x16).toBe(
       'yoto:#cover-icon-16x16',
     );
+
+    // 3. Reorder & rename existing chapters (bumping updatedAt) -> ZERO redundant audio uploads!
+    const refreshed = await listProjectRecordings(book.id);
+    const reorderedAndRenamed = [
+      {
+        ...refreshed[1],
+        name: 'Chapter 2 (Moved First)',
+        orderIndex: 0,
+        updatedAt: Date.now() + 5000,
+      },
+      {
+        ...refreshed[0],
+        name: 'Chapter 1 (Moved Second)',
+        orderIndex: 1,
+        updatedAt: Date.now() + 5000,
+      },
+    ];
+    for (const r of reorderedAndRenamed) {
+      await putRecording(r);
+    }
+
+    const third = await uploadBookToYoto({
+      project: savedProject!,
+      recordings: reorderedAndRenamed,
+      targetCardId: savedProject!.yotoCardId,
+    });
+
+    expect(third).toEqual({
+      cardId: 'CARD1',
+      updatedExisting: true,
+      uploadedChapters: 0,
+      reusedChapters: 2,
+      totalChapters: 2,
+    });
+    expect(uploadUrlCalls).toBe(2);
+    expect(putAudioCalls).toBe(2);
+
+    const thirdBody = contentPayloads[2] as {
+      content: { chapters: Array<{ title: string }> };
+    };
+    expect(thirdBody.content.chapters.map((c) => c.title)).toEqual([
+      'Chapter 2 (Moved First)',
+      'Chapter 1 (Moved Second)',
+    ]);
   });
 });
+

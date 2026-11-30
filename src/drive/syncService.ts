@@ -1,8 +1,10 @@
 import type {
   AppSettings,
+  BookMergeRedirect,
   BookProject,
   DriveAccessProposal,
   DriveCollaboratorPermission,
+  DriveLibraryManifestFile,
   DriveProjectMetadataFile,
   ImportedBookSource,
   Recording,
@@ -14,13 +16,21 @@ import {
   getProjectCover,
   getRecording,
   getRecordingBlob,
+  listBookMergeRedirects,
   listProjectRecordings,
   listProjects,
+  putBookMergeRedirects,
   putProject,
   putProjectCover,
   putRecording,
   putRecordingBlob,
 } from '../storage/db';
+import {
+  applyBookMergeRedirectsLocally,
+  mergeRedirectMaps,
+  redirectListToMap,
+  resolveCanonicalProjectId,
+} from '../storage/bookMerge';
 import { blobToArrayBuffer } from '../utils/blob';
 import {
   buildChapterDriveFileName,
@@ -58,6 +68,7 @@ export interface SyncResult {
 }
 
 const PROJECT_METADATA_FILENAME = 'project.json';
+const LIBRARY_MANIFEST_FILENAME = 'library.json';
 const COVER_FILENAME = 'cover.jpg';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
@@ -131,7 +142,29 @@ async function ensureProjectFolder(
       return existing.id;
     }
   }
-  const folder = await client.findOrCreateFolder(safeFolderName, rootFolderId);
+  const candidate = await client.findFolderByName(safeFolderName, rootFolderId);
+  if (candidate) {
+    const candidateChildren = await client.listFolderChildren(candidate.id);
+    const candidateMetaFile = candidateChildren.find(
+      (f) => f.name === PROJECT_METADATA_FILENAME,
+    );
+    if (candidateMetaFile) {
+      try {
+        const candidateMeta =
+          await client.downloadJsonFile<DriveProjectMetadataFile>(
+            candidateMetaFile.id,
+          );
+        if (candidateMeta?.id === project.id) {
+          return candidate.id;
+        }
+      } catch {
+        // Unreadable manifest — create a fresh distinct folder below
+      }
+    } else if (candidateChildren.length === 0) {
+      return candidate.id;
+    }
+  }
+  const folder = await client.createFolder(safeFolderName, rootFolderId);
   return folder.id;
 }
 
@@ -274,6 +307,7 @@ export async function pullSingleBookFolderFromDrive(
   options?: {
     isShared?: boolean;
     defaultRole?: ShareAccessRole;
+    mergedRedirects?: Readonly<Record<string, BookMergeRedirect>>;
   },
 ): Promise<{ projectId: string | null; updated: boolean }> {
   const files = await client.listFolderChildren(folder.id);
@@ -305,6 +339,22 @@ export async function pullSingleBookFolderFromDrive(
     recordSyncDebugEvent('sync', 'pull_book_manifest_invalid', {
       folderId: folder.id,
       metaFileId: metaFile.id,
+    });
+    return { projectId: null, updated: false };
+  }
+
+  if (
+    options?.mergedRedirects &&
+    resolveCanonicalProjectId(remoteMeta.id, options.mergedRedirects) !==
+      remoteMeta.id
+  ) {
+    recordSyncDebugEvent('sync', 'pull_book_skipped_merged_redirect', {
+      folderId: folder.id,
+      projectId: remoteMeta.id,
+      intoProjectId: resolveCanonicalProjectId(
+        remoteMeta.id,
+        options.mergedRedirects,
+      ),
     });
     return { projectId: null, updated: false };
   }
@@ -358,6 +408,7 @@ export async function pullSingleBookFolderFromDrive(
   let didUpdate = false;
   if (shouldTakeRemoteBookMeta) {
     const mergedProject: BookProject = {
+      ...(existingLocal ?? {}),
       id: remoteMeta.id,
       title: remoteMeta.title,
       author: remoteMeta.author || '',
@@ -377,8 +428,6 @@ export async function pullSingleBookFolderFromDrive(
       accessRole: detectedRole,
       importedFrom: remoteMeta.importedFrom,
       deletedRecordingIds: mergedDeletedIds.length ? mergedDeletedIds : undefined,
-      yotoCardId: existingLocal?.yotoCardId,
-      yotoLastSyncedAt: existingLocal?.yotoLastSyncedAt,
       syncStatus:
         existingLocal?.syncStatus === 'pending_upload' && detectedRole !== 'reader'
           ? 'pending_upload'
@@ -549,7 +598,8 @@ export async function pushProjectToDrive(
     }
   }
 
-  // 2. Upload any local/pending recordings & keep Drive filenames in sync with order/title
+  // 2. Upload any local/pending recordings (or server-side copy chapters merged from another book)
+  //    & keep Drive filenames in sync with order/title
   const recordings = await listProjectRecordings(updatedProject.id);
   const updatedRecordings: Recording[] = [];
   let pushedRecordings = 0;
@@ -562,7 +612,56 @@ export async function pushProjectToDrive(
       rec.extension,
     );
 
-    if (
+    if (rec.pendingDriveCopyFromFileId) {
+      const localBlob = await getRecordingBlob(rec.id);
+      onProgress?.({
+        phase: 'pushing',
+        message: `Moving "${rec.name}" to merged book…`,
+        current: i + 1,
+        total: recordings.length,
+      });
+
+      let copiedSummary: DriveFileSummary | null = null;
+      try {
+        copiedSummary = await copyDriveFileWithFallback(
+          client,
+          rec.pendingDriveCopyFromFileId,
+          desiredName,
+          rec.mimeType,
+          folderId,
+        );
+      } catch (err) {
+        if (err instanceof DriveApiError && err.status === 401) {
+          throw err;
+        }
+        if (localBlob) {
+          copiedSummary = await client.uploadBinaryResumable(
+            desiredName,
+            rec.mimeType,
+            folderId,
+            localBlob,
+          );
+        } else {
+          const msg = err instanceof Error ? err.message : 'Copy failed';
+          rec = { ...rec, syncStatus: 'error', syncError: msg };
+          await putRecording(rec);
+          throw err;
+        }
+      }
+
+      if (copiedSummary) {
+        rec = {
+          ...rec,
+          driveFileId: copiedSummary.id,
+          driveFileName: desiredName,
+          pendingDriveCopyFromFileId: undefined,
+          syncStatus: localBlob ? 'synced' : 'cloud_only',
+          syncError: undefined,
+        };
+        await putRecording(rec);
+        pushedRecordings += 1;
+      }
+    } else if (
       rec.syncStatus === 'local_only' ||
       rec.syncStatus === 'pending_upload' ||
       rec.syncStatus === 'error' ||
@@ -634,6 +733,167 @@ export async function pushProjectToDrive(
   return { pushedRecordings };
 }
 
+function parseRemoteLibraryManifest(
+  raw: DriveLibraryManifestFile | null | undefined,
+): Record<string, BookMergeRedirect> {
+  if (!raw || typeof raw !== 'object' || !raw.mergedProjects) return {};
+  const map: Record<string, BookMergeRedirect> = {};
+  for (const [secondaryId, entry] of Object.entries(raw.mergedProjects)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (!entry.intoProjectId || entry.intoProjectId === secondaryId) continue;
+    map[secondaryId] = {
+      secondaryProjectId: secondaryId,
+      intoProjectId: entry.intoProjectId,
+      mergedAt: Number(entry.mergedAt) || 0,
+      ...(entry.secondaryDriveFolderId
+        ? { secondaryDriveFolderId: entry.secondaryDriveFolderId }
+        : {}),
+    };
+  }
+  return map;
+}
+
+function redirectMapsEqual(
+  a: Readonly<Record<string, BookMergeRedirect>>,
+  b: Readonly<Record<string, BookMergeRedirect>>,
+): boolean {
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (k !== keysB[i]) return false;
+    const va = a[k];
+    const vb = b[k];
+    if (
+      va.intoProjectId !== vb.intoProjectId ||
+      va.mergedAt !== vb.mergedAt ||
+      (va.secondaryDriveFolderId ?? '') !== (vb.secondaryDriveFolderId ?? '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface PulledLibraryManifestState {
+  redirects: Record<string, BookMergeRedirect>;
+  remoteFileId?: string;
+  needsUpload: boolean;
+}
+
+async function pullAndJoinLibraryManifest(
+  client: DriveClient,
+  rootChildren: readonly DriveFileSummary[],
+): Promise<PulledLibraryManifestState> {
+  const localRedirects = redirectListToMap(await listBookMergeRedirects());
+  const manifestFile = rootChildren.find(
+    (f) => f.name === LIBRARY_MANIFEST_FILENAME && f.mimeType !== FOLDER_MIME,
+  );
+  let remoteRedirects: Record<string, BookMergeRedirect> = {};
+
+  if (manifestFile) {
+    try {
+      const raw = await client.downloadJsonFile<DriveLibraryManifestFile>(
+        manifestFile.id,
+      );
+      remoteRedirects = parseRemoteLibraryManifest(raw);
+    } catch (err) {
+      if (err instanceof DriveApiError && err.status === 401) throw err;
+      recordSyncDebugEvent('sync', 'pull_library_manifest_error', {
+        fileId: manifestFile.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const joined = mergeRedirectMaps(localRedirects, remoteRedirects);
+  const joinedList = Object.values(joined);
+  if (joinedList.length > 0 && !redirectMapsEqual(localRedirects, joined)) {
+    await putBookMergeRedirects(joinedList);
+  }
+
+  const needsUpload =
+    joinedList.length > 0 &&
+    (!manifestFile || !redirectMapsEqual(remoteRedirects, joined));
+
+  return {
+    redirects: joined,
+    remoteFileId: manifestFile?.id,
+    needsUpload,
+  };
+}
+
+async function finalizeBookMergesOnDrive(
+  client: DriveClient,
+  rootFolderId: string,
+  rootRole: ShareAccessRole,
+  manifestState: PulledLibraryManifestState,
+): Promise<void> {
+  if (rootRole === 'reader') return;
+
+  // Refresh redirects in case local absorption updated any entries
+  const latestLocal = redirectListToMap(await listBookMergeRedirects());
+  const finalRedirects = mergeRedirectMaps(manifestState.redirects, latestLocal);
+  const entries = Object.values(finalRedirects);
+  if (entries.length === 0) return;
+
+  if (
+    manifestState.needsUpload ||
+    !redirectMapsEqual(manifestState.redirects, finalRedirects)
+  ) {
+    const mergedProjectsPayload: DriveLibraryManifestFile['mergedProjects'] = {};
+    for (const entry of entries) {
+      mergedProjectsPayload[entry.secondaryProjectId] = {
+        intoProjectId: entry.intoProjectId,
+        mergedAt: entry.mergedAt,
+        ...(entry.secondaryDriveFolderId
+          ? { secondaryDriveFolderId: entry.secondaryDriveFolderId }
+          : {}),
+      };
+    }
+    const payload: DriveLibraryManifestFile = {
+      schemaVersion: 1,
+      updatedAt: Date.now(),
+      mergedProjects: mergedProjectsPayload,
+    };
+    await client.uploadJsonFile(
+      LIBRARY_MANIFEST_FILENAME,
+      rootFolderId,
+      payload,
+      manifestState.remoteFileId,
+    );
+  }
+
+  // Safely trash absorbed secondary Drive folders ONLY after the canonical primary
+  // book is synced with zero pending chapter copies and has a distinct Drive folder ID.
+  for (const entry of entries) {
+    if (!entry.secondaryDriveFolderId) continue;
+    const canonicalId = resolveCanonicalProjectId(
+      entry.secondaryProjectId,
+      finalRedirects,
+    );
+    const primary = await getProject(canonicalId);
+    if (
+      !primary ||
+      primary.accessRole === 'reader' ||
+      primary.syncStatus !== 'synced' ||
+      !primary.driveFolderId
+    ) {
+      continue;
+    }
+    if (entry.secondaryDriveFolderId === primary.driveFolderId) {
+      // Never trash Primary's own folder if a historical same-name collision merged their folders!
+      continue;
+    }
+    const primaryRecs = await listProjectRecordings(primary.id);
+    if (primaryRecs.some((r) => Boolean(r.pendingDriveCopyFromFileId))) {
+      continue;
+    }
+    await client.trashFile(entry.secondaryDriveFolderId).catch(() => {});
+  }
+}
+
 export async function pullRemoteProjectsFromDrive(
   client: DriveClient,
   rootFolderId: string,
@@ -643,13 +903,17 @@ export async function pullRemoteProjectsFromDrive(
     rootRole?: ShareAccessRole;
     sharedBookFolders?: AppSettings['sharedBookFolders'];
   },
-): Promise<{ pulledProjects: number }> {
+): Promise<{
+  pulledProjects: number;
+  libraryManifest: PulledLibraryManifestState;
+}> {
   onProgress?.({
     phase: 'pulling',
     message: 'Checking Google Drive for updates & shared books…',
   });
 
   const children = await client.listFolderChildren(rootFolderId);
+  const libraryManifest = await pullAndJoinLibraryManifest(client, children);
   const bookFolders = children.filter((c) => c.mimeType === FOLDER_MIME);
   recordSyncDebugEvent('sync', 'pull_root_children', {
     rootFolderId,
@@ -658,6 +922,7 @@ export async function pullRemoteProjectsFromDrive(
     totalChildren: children.length,
     folderCount: bookFolders.length,
     linkedSharedBookCount: options?.sharedBookFolders?.length ?? 0,
+    mergeRedirectCount: Object.keys(libraryManifest.redirects).length,
   });
   const seenFolderIds = new Set<string>();
   let pulledProjects = 0;
@@ -667,6 +932,7 @@ export async function pullRemoteProjectsFromDrive(
     const res = await pullSingleBookFolderFromDrive(client, folder, {
       isShared: options?.isSharedLibrary || folder.shared || folder.ownedByMe === false,
       defaultRole: options?.rootRole,
+      mergedRedirects: libraryManifest.redirects,
     });
     if (res.updated) pulledProjects += 1;
   }
@@ -687,6 +953,7 @@ export async function pullRemoteProjectsFromDrive(
       const res = await pullSingleBookFolderFromDrive(client, folder, {
         isShared: true,
         defaultRole: link.role,
+        mergedRedirects: libraryManifest.redirects,
       });
       if (res.updated) pulledProjects += 1;
     } catch (err) {
@@ -699,7 +966,7 @@ export async function pullRemoteProjectsFromDrive(
     }
   }
 
-  return { pulledProjects };
+  return { pulledProjects, libraryManifest };
 }
 
 function isSameUserEmail(a?: string | null, b?: string | null): boolean {
@@ -1614,8 +1881,8 @@ export async function syncAllWithDrive(
     const root = await ensureRootFolder(client, settings);
     const isSharedLibrary = settings.driveLibraryMode === 'shared';
 
-    // 1. PULL & MERGE FIRST so collaborator changes & new chapters are always preserved!
-    let { pulledProjects } = await pullRemoteProjectsFromDrive(
+    // 1. PULL & MERGE FIRST so collaborator changes, new chapters & merge redirects are always preserved!
+    const pullRes = await pullRemoteProjectsFromDrive(
       client,
       root.id,
       onProgress,
@@ -1625,6 +1892,20 @@ export async function syncAllWithDrive(
         sharedBookFolders: settings.sharedBookFolders,
       },
     );
+    let pulledProjects = pullRes.pulledProjects;
+    const { libraryManifest } = pullRes;
+
+    // 1.2. APPLY BOOK MERGE REDIRECTS locally (re-parenting any offline chapters/drafts from
+    // absorbed duplicates onto their canonical primary book before pushing!)
+    if (Object.keys(libraryManifest.redirects).length > 0) {
+      const absorbed = await applyBookMergeRedirectsLocally(
+        libraryManifest.redirects,
+        { hasLinkedDrive: true },
+      );
+      if (absorbed.absorbedProjectIds.length > 0) {
+        pulledProjects += absorbed.absorbedProjectIds.length;
+      }
+    }
 
     // 1.5. MIRROR UPSTREAM UPDATES for imported books (non-importer family members skip silently)
     const currentUserEmail = googleAuth.getState().userEmail;
@@ -1654,7 +1935,7 @@ export async function syncAllWithDrive(
     }
 
     // 2. PUSH local writable projects (skipping read-only Listener books, unshared personal books
-    // while connected to a shared library, and already-synced mirrored imports)
+    // while connected to a shared library, already-synced mirrored imports, and absorbed books)
     const localProjects = await listProjects();
     let pushedProjects = 0;
     let pushedRecordings = 0;
@@ -1664,6 +1945,12 @@ export async function syncAllWithDrive(
       if (root.role === 'reader' && !project.driveFolderId) continue;
       if (isSharedLibrary && isUnsharedPersonalBook(project)) continue;
       if (project.importedFrom && project.syncStatus === 'synced') continue;
+      if (
+        resolveCanonicalProjectId(project.id, libraryManifest.redirects) !==
+        project.id
+      ) {
+        continue;
+      }
 
       try {
         const res = await pushProjectToDrive(
@@ -1690,6 +1977,24 @@ export async function syncAllWithDrive(
       }
     }
 
+    // 3. Publish merged library.json redirects & safely trash absorbed secondary folders
+    if (root.role !== 'reader') {
+      try {
+        await finalizeBookMergesOnDrive(
+          client,
+          root.id,
+          root.role,
+          libraryManifest,
+        );
+      } catch (err) {
+        if (err instanceof DriveApiError && err.status === 401) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`Library manifest: ${msg}`);
+      }
+    }
+
     onProgress?.({ phase: 'done', message: 'Google Drive is up to date.' });
 
     return {
@@ -1700,6 +2005,40 @@ export async function syncAllWithDrive(
       pulledProjects,
       errors,
     };
+  });
+}
+
+/**
+ * Syncs a freshly merged primary book to Google Drive:
+ * 1. Copies any Drive-hosted secondary chapters server-side into Primary's folder and updates project.json.
+ * 2. Joins & uploads the root library.json merge redirect manifest so collaborator devices converge without resurrection.
+ * 3. Safely trashes the absorbed secondary book's Drive folder (when distinct from Primary's folder).
+ */
+export async function syncMergedBookWithDrive(
+  primaryProjectId: string,
+  settings: AppSettings,
+  onProgress?: (update: SyncProgressUpdate) => void,
+  clientOverride?: DriveClient,
+): Promise<{ rootFolderId: string; pushedRecordings: number }> {
+  return withAuthorizedClient(clientOverride, async (client) => {
+    const root = await ensureRootFolder(client, settings);
+    if (root.role === 'reader') {
+      return { rootFolderId: root.id, pushedRecordings: 0 };
+    }
+
+    const { pushedRecordings } = await pushProjectToDrive(
+      client,
+      primaryProjectId,
+      root.id,
+      onProgress,
+    );
+
+    const rootChildren = await client.listFolderChildren(root.id);
+    const libraryManifest = await pullAndJoinLibraryManifest(client, rootChildren);
+    await finalizeBookMergesOnDrive(client, root.id, root.role, libraryManifest);
+
+    onProgress?.({ phase: 'done', message: 'Merged book synced to Google Drive.' });
+    return { rootFolderId: root.id, pushedRecordings };
   });
 }
 

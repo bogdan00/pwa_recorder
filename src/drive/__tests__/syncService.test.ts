@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BookProject, DriveProjectMetadataFile, Recording } from '../../types/models';
+import type {
+  BookProject,
+  DriveLibraryManifestFile,
+  DriveProjectMetadataFile,
+  Recording,
+} from '../../types/models';
 import { getDefaultSettings } from '../../storage/settings';
 import {
   getProject,
@@ -7,11 +12,13 @@ import {
   getRecording,
   getRecordingBlob,
   listProjectRecordings,
+  listProjects,
   putProject,
   putProjectCover,
   putRecording,
   resetDbConnectionForTests,
 } from '../../storage/db';
+import { mergeBooksLocally } from '../../storage/bookMerge';
 import { encodeWav } from '../../audio/wavEncoder';
 import { blobToArrayBuffer } from '../../utils/blob';
 import { DriveClient } from '../driveClient';
@@ -23,6 +30,7 @@ import {
   rescanBookDriveFolder,
   shareLocalBooksIntoSharedLibrary,
   syncAllWithDrive,
+  syncMergedBookWithDrive,
 } from '../syncService';
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -2224,4 +2232,642 @@ describe('Google Drive client & two-way syncService', () => {
     expect(res.skippedReadOnly).toBe(true);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('never binds an unlinked book to a same-named Drive folder belonging to a different project.id (ADR-05 Invariant #6)', async () => {
+    const newBook: BookProject = {
+      id: 'book-wife-new',
+      title: 'The Gruffalo',
+      author: 'Julia Donaldson',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#9E4736',
+      hasCover: false,
+      syncStatus: 'pending_upload',
+      createdAt: 2000,
+      updatedAt: 2000,
+    };
+    await putProject(newBook);
+
+    const husbandMeta: DriveProjectMetadataFile = {
+      schemaVersion: 1,
+      id: 'book-husband-existing',
+      title: 'The Gruffalo',
+      author: 'Julia Donaldson',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      createdAt: 1000,
+      updatedAt: 1000,
+      recordings: [],
+    };
+
+    const createdFolders: Array<{ name: string; parents?: string[] }> = [];
+    const uploadedManifestParents: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/root-1?fields=') && method === 'GET') {
+        return jsonResponse({
+          id: 'root-1',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files/folder-husband?fields=') && method === 'GET') {
+        return jsonResponse({
+          id: 'folder-husband',
+          name: 'The Gruffalo',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files/folder-wife-distinct?fields=') && method === 'GET') {
+        return jsonResponse({
+          id: 'folder-wife-distinct',
+          name: 'The Gruffalo',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      // Name lookup finds husband's existing folder
+      if (url.includes('/drive/v3/files?q=') && url.includes('The%20Gruffalo')) {
+        return jsonResponse({
+          files: [
+            {
+              id: 'folder-husband',
+              name: 'The Gruffalo',
+              mimeType: 'application/vnd.google-apps.folder',
+              ownedByMe: true,
+            },
+          ],
+        });
+      }
+      // Root folder children
+      if (url.includes('/drive/v3/files?q=') && url.includes('root-1')) {
+        return jsonResponse({
+          files: [
+            {
+              id: 'folder-husband',
+              name: 'The Gruffalo',
+              mimeType: 'application/vnd.google-apps.folder',
+              ownedByMe: true,
+            },
+          ],
+        });
+      }
+      // Husband folder children
+      if (url.includes('/drive/v3/files?q=') && url.includes('folder-husband')) {
+        return jsonResponse({
+          files: [
+            {
+              id: 'meta-husband',
+              name: 'project.json',
+              mimeType: 'application/json',
+            },
+          ],
+        });
+      }
+      // Wife distinct folder children (empty initially)
+      if (url.includes('/drive/v3/files?q=') && url.includes('folder-wife-distinct')) {
+        return jsonResponse({ files: [] });
+      }
+      // Download husband's project.json
+      if (url.includes('/drive/v3/files/meta-husband?alt=media')) {
+        return jsonResponse(husbandMeta);
+      }
+      // Create new distinct folder for wife's book
+      if (url.includes('/drive/v3/files?fields=') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          name: string;
+          parents?: string[];
+        };
+        createdFolders.push(body);
+        return jsonResponse({
+          id: 'folder-wife-distinct',
+          name: body.name,
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      // Multipart manifest uploads
+      if (url.includes('uploadType=multipart')) {
+        const rawBody = String(init?.body ?? '');
+        const metaMatch = rawBody.match(/"parents":\["([^"]+)"\]/);
+        if (metaMatch) uploadedManifestParents.push(metaMatch[1]);
+        return jsonResponse({
+          id: `meta-${uploadedManifestParents.length}`,
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-1' };
+    const client = new DriveClient('test-token');
+    const result = await syncAllWithDrive(settings, undefined, client);
+
+    expect(result.errors).toEqual([]);
+    expect(createdFolders).toHaveLength(1);
+    expect(createdFolders[0].name).toBe('The Gruffalo');
+
+    const husbandLocal = await getProject('book-husband-existing');
+    const wifeLocal = await getProject('book-wife-new');
+    expect(husbandLocal?.driveFolderId).toBe('folder-husband');
+    expect(wifeLocal?.driveFolderId).toBe('folder-wife-distinct');
+    expect(wifeLocal?.driveFolderId).not.toBe(husbandLocal?.driveFolderId);
+  });
+
+  it('copies secondary Drive chapters server-side, writes library.json, trashes secondary folder, and prevents resurrection on a stale collaborator device with offline chapters', async () => {
+    // Shared simulated Drive state across Device A (merges) and Device B (stale + offline chapter)
+    const driveFolders = new Map<
+      string,
+      { id: string; name: string; trashed: boolean }
+    >([
+      ['root-shared', { id: 'root-shared', name: 'Family Library', trashed: false }],
+      ['folder-a', { id: 'folder-a', name: 'The Gruffalo', trashed: false }],
+      ['folder-b', { id: 'folder-b', name: 'Gruffalo', trashed: false }],
+    ]);
+    const folderManifests = new Map<string, DriveProjectMetadataFile>([
+      [
+        'folder-a',
+        {
+          schemaVersion: 1,
+          id: 'book-a',
+          title: 'The Gruffalo',
+          author: 'Julia Donaldson',
+          narrator: '',
+          dedicatedTo: '',
+          description: '',
+          language: 'English',
+          tags: [],
+          coverColor: '#9E4736',
+          createdAt: 1000,
+          updatedAt: 1000,
+          recordings: [
+            {
+              id: 'rec-a1',
+              name: 'Chapter 1',
+              notes: '',
+              recordedBy: 'Dad',
+              orderIndex: 0,
+              durationMs: 10000,
+              mimeType: 'audio/mp4',
+              extension: 'm4a',
+              sampleRate: 48000,
+              channels: 1,
+              fileSizeBytes: 100,
+              peaks: [0.5],
+              driveFileId: 'file-a1',
+              driveFileName: '01 - Chapter 1.m4a',
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+          ],
+        },
+      ],
+      [
+        'folder-b',
+        {
+          schemaVersion: 1,
+          id: 'book-b',
+          title: 'Gruffalo',
+          author: '',
+          narrator: '',
+          dedicatedTo: '',
+          description: '',
+          language: 'English',
+          tags: [],
+          coverColor: '#3D6352',
+          createdAt: 1100,
+          updatedAt: 1100,
+          recordings: [
+            {
+              id: 'rec-b1',
+              name: 'Chapter 2',
+              notes: '',
+              recordedBy: 'Mom',
+              orderIndex: 0,
+              durationMs: 12000,
+              mimeType: 'audio/mp4',
+              extension: 'm4a',
+              sampleRate: 48000,
+              channels: 1,
+              fileSizeBytes: 120,
+              peaks: [0.6],
+              driveFileId: 'file-b1',
+              driveFileName: '01 - Chapter 2.m4a',
+              createdAt: 1200,
+              updatedAt: 1200,
+            },
+          ],
+        },
+      ],
+    ]);
+    let libraryManifest: DriveLibraryManifestFile | null = null;
+    const copiedFiles: Array<{ sourceId: string; name: string; parentId: string; newId: string }> = [];
+    const trashedIds: string[] = [];
+    const uploadedAudioToFolders: Array<{ name: string; parentId: string; newId: string }> = [];
+    let nextId = 1;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      // Resumable upload PUT
+      if (url.startsWith('https://upload.mock/')) {
+        const idx = Number(url.split('/').pop());
+        const entry = uploadedAudioToFolders[idx];
+        return jsonResponse({
+          id: entry.newId,
+          name: entry.name,
+          mimeType: 'audio/mp4',
+          size: '200',
+        });
+      }
+
+      // Server-side files.copy
+      const copyMatch = url.match(/\/drive\/v3\/files\/([^/]+)\/copy/);
+      if (copyMatch && method === 'POST') {
+        const sourceId = decodeURIComponent(copyMatch[1]);
+        const body = JSON.parse(String(init?.body)) as {
+          name: string;
+          parents: string[];
+        };
+        const newId = `copied-${nextId++}`;
+        copiedFiles.push({
+          sourceId,
+          name: body.name,
+          parentId: body.parents[0],
+          newId,
+        });
+        return jsonResponse({
+          id: newId,
+          name: body.name,
+          mimeType: 'audio/mp4',
+        });
+      }
+
+      // Trash or rename file/folder
+      const patchMatch = url.match(/\/drive\/v3\/files\/([^/?]+)$/);
+      if (patchMatch && method === 'PATCH') {
+        const id = decodeURIComponent(patchMatch[1]);
+        const body = JSON.parse(String(init?.body)) as {
+          trashed?: boolean;
+          name?: string;
+        };
+        if (body.trashed) {
+          trashedIds.push(id);
+          const f = driveFolders.get(id);
+          if (f) f.trashed = true;
+        }
+        return jsonResponse({ id });
+      }
+
+      // Verify file/folder exists
+      const verifyMatch = url.match(/\/drive\/v3\/files\/([^/?]+)\?fields=/);
+      if (verifyMatch && method === 'GET') {
+        const id = decodeURIComponent(verifyMatch[1]);
+        const f = driveFolders.get(id);
+        if (!f || f.trashed) return jsonResponse({ error: { message: 'Not found' } }, 404);
+        return jsonResponse({
+          id: f.id,
+          name: f.name,
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+          shared: true,
+          capabilities: { canEdit: true, canAddChildren: true },
+        });
+      }
+
+      // List folder children
+      if (
+        url.includes('/drive/v3/files?q=') &&
+        (url.includes('in+parents') || url.includes('in%20parents'))
+      ) {
+        if (url.includes('root-shared')) {
+          const files: Array<Record<string, unknown>> = [];
+          for (const f of driveFolders.values()) {
+            if (f.id === 'root-shared' || f.trashed) continue;
+            files.push({
+              id: f.id,
+              name: f.name,
+              mimeType: 'application/vnd.google-apps.folder',
+              ownedByMe: true,
+              shared: true,
+              capabilities: { canEdit: true, canAddChildren: true },
+            });
+          }
+          if (libraryManifest) {
+            files.push({
+              id: 'lib-manifest-1',
+              name: 'library.json',
+              mimeType: 'application/json',
+            });
+          }
+          return jsonResponse({ files });
+        }
+        for (const folderId of ['folder-a', 'folder-b']) {
+          if (url.includes(folderId)) {
+            const manifest = folderManifests.get(folderId);
+            const files: Array<Record<string, unknown>> = [];
+            if (manifest) {
+              files.push({
+                id: `meta-${folderId}`,
+                name: 'project.json',
+                mimeType: 'application/json',
+              });
+              for (const rec of manifest.recordings) {
+                if (rec.driveFileId) {
+                  files.push({
+                    id: rec.driveFileId,
+                    name: rec.driveFileName,
+                    mimeType: rec.mimeType,
+                  });
+                }
+              }
+            }
+            return jsonResponse({ files });
+          }
+        }
+        return jsonResponse({ files: [] });
+      }
+
+      // Download JSON files
+      if (url.includes('/drive/v3/files/lib-manifest-1?alt=media')) {
+        return jsonResponse(libraryManifest);
+      }
+      if (url.includes('/drive/v3/files/meta-folder-a?alt=media')) {
+        return jsonResponse(folderManifests.get('folder-a'));
+      }
+      if (url.includes('/drive/v3/files/meta-folder-b?alt=media')) {
+        return jsonResponse(folderManifests.get('folder-b'));
+      }
+
+      // Resumable audio upload init
+      if (url.includes('uploadType=resumable')) {
+        const body = JSON.parse(String(init?.body)) as {
+          name: string;
+          parents?: string[];
+        };
+        const idx = uploadedAudioToFolders.length;
+        uploadedAudioToFolders.push({
+          name: body.name,
+          parentId: body.parents?.[0] ?? 'folder-a',
+          newId: `uploaded-${nextId++}`,
+        });
+        return new Response(null, {
+          status: 200,
+          headers: { Location: `https://upload.mock/${idx}` },
+        });
+      }
+
+      // Multipart JSON upload (project.json or library.json)
+      if (url.includes('uploadType=multipart')) {
+        const rawBody = String(init?.body ?? '');
+        const payload = extractMultipartJsonPayload<Record<string, unknown>>(rawBody);
+        if ('mergedProjects' in payload) {
+          libraryManifest = payload as unknown as DriveLibraryManifestFile;
+          return jsonResponse({
+            id: 'lib-manifest-1',
+            name: 'library.json',
+            mimeType: 'application/json',
+          });
+        }
+        const meta = payload as unknown as DriveProjectMetadataFile;
+        const targetFolderId = meta.id === 'book-a' ? 'folder-a' : 'folder-b';
+        folderManifests.set(targetFolderId, meta);
+        return jsonResponse({
+          id: `meta-${targetFolderId}`,
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = {
+      ...getDefaultSettings(),
+      driveRootFolderId: 'root-shared',
+      driveLibraryMode: 'shared' as const,
+      driveAccessRole: 'writer' as const,
+    };
+    const client = new DriveClient('test-token');
+
+    // --- DEVICE A (Husband): syncs both books, merges book-b into book-a, syncs merge ---
+    await syncAllWithDrive(settings, undefined, client);
+    expect((await listProjects()).map((p) => p.id).sort()).toEqual([
+      'book-a',
+      'book-b',
+    ]);
+
+    await mergeBooksLocally('book-a', 'book-b', {
+      chapterOrder: 'append',
+      hasLinkedDrive: true,
+      now: 5000,
+    });
+    await syncMergedBookWithDrive('book-a', settings, undefined, client);
+
+    // Server-side copy moved file-b1 into folder-a (zero re-upload!), library.json written, folder-b trashed!
+    expect(copiedFiles).toHaveLength(1);
+    expect(copiedFiles[0].sourceId).toBe('file-b1');
+    expect(copiedFiles[0].parentId).toBe('folder-a');
+    const savedLibManifest = libraryManifest as DriveLibraryManifestFile | null;
+    expect(savedLibManifest?.mergedProjects['book-b']?.intoProjectId).toBe('book-a');
+    expect(trashedIds).toEqual(['folder-b']);
+    expect(
+      folderManifests.get('folder-a')?.recordings.map((r) => r.id),
+    ).toEqual(['rec-a1', 'rec-b1']);
+
+    // --- DEVICE B (Wife): fresh IndexedDB holding stale book-a + stale book-b + an OFFLINE chapter in book-b! ---
+    await resetDbConnectionForTests();
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase('storytape-db');
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    });
+
+    await putProject({
+      id: 'book-b',
+      title: 'Gruffalo',
+      author: '',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'folder-b',
+      isShared: true,
+      accessRole: 'writer',
+      syncStatus: 'pending_upload',
+      createdAt: 1100,
+      updatedAt: 6000,
+    });
+    await putRecording(
+      {
+        id: 'rec-b1',
+        projectId: 'book-b',
+        name: 'Chapter 2',
+        notes: '',
+        recordedBy: 'Mom',
+        orderIndex: 0,
+        durationMs: 12000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 48000,
+        channels: 1,
+        fileSizeBytes: 120,
+        peaks: [0.6],
+        driveFileId: 'file-b1',
+        driveFileName: '01 - Chapter 2.m4a',
+        syncStatus: 'synced',
+        createdAt: 1200,
+        updatedAt: 1200,
+      },
+      new Blob(['mom-ch2'], { type: 'audio/mp4' }),
+    );
+    await putRecording(
+      {
+        id: 'rec-b2-offline',
+        projectId: 'book-b',
+        name: 'Chapter 3 (Offline)',
+        notes: 'Recorded on airplane',
+        recordedBy: 'Mom',
+        orderIndex: 1,
+        durationMs: 9000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 48000,
+        channels: 1,
+        fileSizeBytes: 150,
+        peaks: [0.4],
+        syncStatus: 'pending_upload',
+        createdAt: 6000,
+        updatedAt: 6000,
+      },
+      new Blob(['mom-offline-ch3'], { type: 'audio/mp4' }),
+    );
+
+    const wifeSync = await syncAllWithDrive(settings, undefined, client);
+    expect(wifeSync.errors).toEqual([]);
+
+    // Zero resurrection: ONLY book-a exists on Wife's phone and on Drive!
+    const wifeProjects = await listProjects();
+    expect(wifeProjects.map((p) => p.id)).toEqual(['book-a']);
+
+    // Wife's offline chapter was automatically re-parented to book-a and uploaded to folder-a!
+    const wifeRecs = await listProjectRecordings('book-a');
+    expect(wifeRecs.map((r) => r.id)).toEqual(['rec-a1', 'rec-b1', 'rec-b2-offline']);
+    expect(wifeRecs[2].recordedBy).toBe('Mom');
+    expect(wifeRecs[2].syncStatus).toBe('synced');
+    expect(uploadedAudioToFolders).toHaveLength(1);
+    expect(uploadedAudioToFolders[0].parentId).toBe('folder-a');
+    expect(
+      folderManifests.get('folder-a')?.recordings.map((r) => r.id),
+    ).toEqual(['rec-a1', 'rec-b1', 'rec-b2-offline']);
+  });
+
+  it('never trashes Primary Drive folder when a historical collision left both merged books sharing the same driveFolderId', async () => {
+    await putProject({
+      id: 'book-primary',
+      title: 'Shared Collision Book',
+      author: '',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#9E4736',
+      hasCover: false,
+      driveFolderId: 'shared-same-folder',
+      syncStatus: 'synced',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await putProject({
+      id: 'book-secondary',
+      title: 'Shared Collision Book',
+      author: '',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'shared-same-folder',
+      syncStatus: 'synced',
+      createdAt: 1100,
+      updatedAt: 1100,
+    });
+
+    await mergeBooksLocally('book-primary', 'book-secondary', {
+      hasLinkedDrive: true,
+      now: 2000,
+    });
+
+    const trashedIds: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (method === 'PATCH' && url.includes('/drive/v3/files/')) {
+        const body = JSON.parse(String(init?.body)) as { trashed?: boolean };
+        if (body.trashed) trashedIds.push(url);
+        return jsonResponse({ id: 'shared-same-folder' });
+      }
+      if (url.includes('/drive/v3/files/root-1?fields=')) {
+        return jsonResponse({
+          id: 'root-1',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files/shared-same-folder?fields=')) {
+        return jsonResponse({
+          id: 'shared-same-folder',
+          name: 'Shared Collision Book',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files?q=')) {
+        return jsonResponse({ files: [] });
+      }
+      if (url.includes('uploadType=multipart')) {
+        return jsonResponse({
+          id: 'meta-1',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-1' };
+    await syncMergedBookWithDrive(
+      'book-primary',
+      settings,
+      undefined,
+      new DriveClient('test-token'),
+    );
+
+    expect(trashedIds).toEqual([]);
+  });
 });
+

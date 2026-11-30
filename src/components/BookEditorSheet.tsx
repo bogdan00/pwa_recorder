@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Image as ImageIcon, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Camera, Image as ImageIcon, Trash2, X } from 'lucide-react';
 import { BOOK_COVER_PALETTE, type BookProject } from '../types/models';
+import { findDuplicateTitleMatch } from '../storage/bookMerge';
 import { getProjectCover } from '../storage/db';
 import { resizeCoverImage } from '../utils/imageResize';
 import { BookCover } from './BookCover';
@@ -19,6 +20,9 @@ export interface BookFormSubmission {
 interface BookEditorSheetProps {
   open: boolean;
   initialProject?: BookProject | null;
+  existingProjects?: readonly BookProject[];
+  chapterCountsByProject?: ReadonlyMap<string, number>;
+  onOpenExistingBook?: (projectId: string) => void;
   onClose: () => void;
   onSave: (data: BookFormSubmission) => Promise<void>;
   onDelete?: (projectId: string) => Promise<void>;
@@ -27,6 +31,9 @@ interface BookEditorSheetProps {
 export const BookEditorSheet: React.FC<BookEditorSheetProps> = ({
   open,
   initialProject,
+  existingProjects,
+  chapterCountsByProject,
+  onOpenExistingBook,
   onClose,
   onSave,
   onDelete,
@@ -102,6 +109,11 @@ export const BookEditorSheet: React.FC<BookEditorSheetProps> = ({
       }
     };
   }, []);
+
+  const duplicateMatch = useMemo(() => {
+    if (initialProject || !existingProjects?.length) return null;
+    return findDuplicateTitleMatch(title, existingProjects);
+  }, [existingProjects, initialProject, title]);
 
   if (!open) return null;
 
@@ -276,6 +288,38 @@ export const BookEditorSheet: React.FC<BookEditorSheetProps> = ({
               required
               autoFocus={!initialProject}
             />
+            {duplicateMatch && (
+              <div
+                className="book-editor-duplicate-alert"
+                role="status"
+                data-testid="duplicate-book-warning"
+              >
+                <div className="book-editor-duplicate-alert__body">
+                  <AlertTriangle
+                    size={15}
+                    className="book-editor-duplicate-alert__icon"
+                  />
+                  <span>
+                    <strong>{duplicateMatch.title}</strong> already exists (
+                    {chapterCountsByProject?.get(duplicateMatch.id) ?? 0}{' '}
+                    {(chapterCountsByProject?.get(duplicateMatch.id) ?? 0) === 1
+                      ? 'chapter'
+                      : 'chapters'}
+                    ).
+                  </span>
+                </div>
+                {onOpenExistingBook && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm book-editor-duplicate-alert__action"
+                    data-testid="open-existing-duplicate-btn"
+                    onClick={() => onOpenExistingBook(duplicateMatch.id)}
+                  >
+                    Open Existing
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="field">

@@ -16,6 +16,7 @@ export type NavigationOverlay =
   | { kind: 'settings'; tab: SettingsTab }
   | { kind: 'theme' }
   | { kind: 'book-editor'; projectId: string | null }
+  | { kind: 'merge-books'; primaryProjectId: string; secondaryProjectId: string }
   | { kind: 'import-audio'; projectId: string }
   | { kind: 'yoto-upload'; projectId: string }
   | { kind: 'share'; scope: 'library' }
@@ -158,6 +159,14 @@ export function overlaysEqual(
       x.kind === 'book-editor' &&
       y.kind === 'book-editor' &&
       x.projectId !== y.projectId
+    ) {
+      return false;
+    }
+    if (
+      x.kind === 'merge-books' &&
+      y.kind === 'merge-books' &&
+      (x.primaryProjectId !== y.primaryProjectId ||
+        x.secondaryProjectId !== y.secondaryProjectId)
     ) {
       return false;
     }

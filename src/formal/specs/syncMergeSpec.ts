@@ -413,3 +413,46 @@ export function resolveAccessRoleIr(vars: {
   );
 }
 
+/**
+ * Shared Expression IR for a single `library.json` book-merge redirect slot (`secondaryId -> target`).
+ * Mirrors `mergeRedirectMaps` in `src/storage/bookMerge.ts`:
+ *   - Once present (`merged = true`), a redirect is NEVER cleared (Zero-Resurrection Permanence).
+ *   - When both replicas have a redirect for the same `secondaryId`, total-order LWW on
+ *     `(mergedAt, targetRank)` resolves deterministically.
+ */
+export interface RedirectSlotIr {
+  readonly merged: BoolExpr;
+  readonly ver: LwwIr; // t = mergedAt, r = canonical rank of intoProjectId
+}
+
+export function joinRedirectSlotIr(
+  a: RedirectSlotIr,
+  b: RedirectSlotIr,
+): RedirectSlotIr {
+  const merged = E.or(a.merged, b.merged);
+  const joinedVer = joinLwwIr(a.ver, b.ver);
+  return {
+    merged,
+    ver: {
+      t: E.iteInt(
+        E.and(a.merged, b.merged),
+        joinedVer.t,
+        E.iteInt(a.merged, a.ver.t, b.ver.t),
+      ),
+      r: E.iteInt(
+        E.and(a.merged, b.merged),
+        joinedVer.r,
+        E.iteInt(a.merged, a.ver.r, b.ver.r),
+      ),
+    },
+  };
+}
+
+export function redirectSlotEqIr(a: RedirectSlotIr, b: RedirectSlotIr): BoolExpr {
+  return E.and(
+    E.boolEq(a.merged, b.merged),
+    E.implies(a.merged, lwwEqIr(a.ver, b.ver)),
+  );
+}
+
+

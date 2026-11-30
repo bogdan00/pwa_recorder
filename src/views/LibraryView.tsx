@@ -1,10 +1,12 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  Check,
   Cloud,
   CloudOff,
   CloudUpload,
   Download,
+  GitMerge,
   Loader2,
   Palette,
   Play,
@@ -25,10 +27,14 @@ import type {
   ShareAccessRole,
 } from '../types/models';
 import type { GoogleAuthState } from '../drive/googleAuth';
+import { canMergeBook } from '../storage/bookMerge';
 import { formatDurationMs, formatHumanDuration } from '../utils/format';
 import { BookCover } from '../components/BookCover';
 import type { SettingsTab } from './SettingsSheet';
 import './LibraryView.css';
+
+const LONG_PRESS_MS = 420;
+const LONG_PRESS_MOVE_TOLERANCE_PX = 10;
 
 interface LibraryViewProps {
   projects: BookProject[];
@@ -48,6 +54,7 @@ interface LibraryViewProps {
   onInstallApp?: () => void;
   onDismissInstallBanner?: () => void;
   onOpenBook: (projectId: string) => void;
+  onMergeBooks?: (projectIdA: string, projectIdB: string) => void;
   onNewBook: () => void;
   onOpenThemeSwitcher: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
@@ -80,6 +87,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onInstallApp,
   onDismissInstallBanner,
   onOpenBook,
+  onMergeBooks,
   onNewBook,
   onOpenThemeSwitcher,
   onOpenSettings,
@@ -93,6 +101,114 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('updated');
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressClickForIdRef = useRef<string | null>(null);
+
+  const eligibleMergeCount = useMemo(
+    () => projects.filter(canMergeBook).length,
+    [projects],
+  );
+  const canEnterMergeSelection = Boolean(onMergeBooks && eligibleMergeCount >= 2);
+
+  const cancelLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  }, []);
+
+  const exitSelectionMode = useCallback(() => {
+    cancelLongPress();
+    setSelectionMode(false);
+    setSelectedIds([]);
+  }, [cancelLongPress]);
+
+  useEffect(() => () => cancelLongPress(), [cancelLongPress]);
+
+  // Keep selections valid if books change or drop below 2 eligible items
+  useEffect(() => {
+    if (!selectionMode) return;
+    if (!canEnterMergeSelection) {
+      setSelectionMode(false);
+      setSelectedIds([]);
+      return;
+    }
+    const eligibleSet = new Set(projects.filter(canMergeBook).map((p) => p.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => eligibleSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [canEnterMergeSelection, projects, selectionMode]);
+
+  useEffect(() => {
+    if (!selectionMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        exitSelectionMode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [exitSelectionMode, selectionMode]);
+
+  const handleCardPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    project: BookProject,
+    isSelectable: boolean,
+  ) => {
+    if (selectionMode || !canEnterMergeSelection || !isSelectable) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    cancelLongPress();
+    longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressOriginRef.current = null;
+      suppressClickForIdRef.current = project.id;
+      setSelectionMode(true);
+      setSelectedIds([project.id]);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(15);
+      }
+    }, LONG_PRESS_MS);
+  };
+
+  const handleCardPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const origin = longPressOriginRef.current;
+    if (!origin) return;
+    const dist = Math.hypot(e.clientX - origin.x, e.clientY - origin.y);
+    if (dist > LONG_PRESS_MOVE_TOLERANCE_PX) {
+      cancelLongPress();
+    }
+  };
+
+  const handleCardClick = (project: BookProject, isSelectable: boolean) => {
+    if (suppressClickForIdRef.current === project.id) {
+      suppressClickForIdRef.current = null;
+      return;
+    }
+    if (selectionMode) {
+      if (!isSelectable) return;
+      setSelectedIds((prev) =>
+        prev.includes(project.id)
+          ? prev.filter((id) => id !== project.id)
+          : [...prev, project.id],
+      );
+      return;
+    }
+    onOpenBook(project.id);
+  };
+
+  const handleMergeSelected = () => {
+    if (!onMergeBooks || selectedIds.length !== 2) return;
+    const [firstId, secondId] = selectedIds;
+    exitSelectionMode();
+    onMergeBooks(firstId, secondId);
+  };
 
   const pendingCount = useMemo(() => {
     let count = 0;
@@ -172,6 +288,41 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       className={`library-page ${hasMiniPlayer ? 'library-page--with-mini' : ''}`}
     >
       <header className="library-header">
+        {selectionMode ? (
+          <div
+            className="app-container library-header__inner library-selection-bar"
+            data-testid="library-selection-bar"
+          >
+            <div className="library-selection-bar__left">
+              <button
+                type="button"
+                className="icon-btn"
+                id="cancel-selection-btn"
+                onClick={exitSelectionMode}
+                aria-label="Cancel selection"
+              >
+                <X size={20} />
+              </button>
+              <span
+                className="library-selection-bar__count"
+                data-testid="selection-count"
+              >
+                {selectedIds.length} selected
+              </span>
+            </div>
+
+            <button
+              type="button"
+              id="merge-selected-books-btn"
+              className="btn btn-primary btn-sm"
+              disabled={selectedIds.length !== 2}
+              onClick={handleMergeSelected}
+            >
+              <GitMerge size={15} />
+              Merge Books
+            </button>
+          </div>
+        ) : (
         <div className="app-container library-header__inner">
           <div className="brand-mark">
             <img
@@ -281,9 +432,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </button>
           </div>
         </div>
+        )}
       </header>
 
       <main className="app-container library-content">
+        {selectionMode && (
+          <div
+            className="selection-hint-banner"
+            role="status"
+            data-testid="selection-hint-banner"
+          >
+            {selectedIds.length < 2
+              ? 'Select 1 more book to merge them into one.'
+              : selectedIds.length === 2
+                ? 'Ready to merge — tap Merge Books above.'
+                : 'Select exactly 2 books to merge.'}
+          </div>
+        )}
         {/* Shared Family Library active banner */}
         {driveLibraryMode === 'shared' && !sharedLibraryBannerDismissed && (
           <section
@@ -571,12 +736,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   r.syncStatus === 'error',
               );
 
+              const isSelectable = canMergeBook(project);
+              const isSelected = selectionMode && selectedIds.includes(project.id);
+
               return (
                 <button
                   key={project.id}
                   type="button"
-                  className="book-card"
-                  onClick={() => onOpenBook(project.id)}
+                  className={`book-card ${isSelected ? 'book-card--selected' : ''} ${
+                    selectionMode && !isSelectable ? 'book-card--unselectable' : ''
+                  }`}
+                  onPointerDown={(e) => handleCardPointerDown(e, project, isSelectable)}
+                  onPointerMove={handleCardPointerMove}
+                  onPointerUp={cancelLongPress}
+                  onPointerCancel={cancelLongPress}
+                  onPointerLeave={cancelLongPress}
+                  onContextMenu={(e) => {
+                    if (canEnterMergeSelection && isSelectable) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onClick={() => handleCardClick(project, isSelectable)}
+                  disabled={selectionMode && !isSelectable}
+                  aria-pressed={selectionMode ? isSelected : undefined}
+                  data-selected={selectionMode ? (isSelected ? 'true' : 'false') : undefined}
                   data-testid={`book-card-${project.id}`}
                 >
                   <div className="book-card__cover-wrap">
@@ -589,7 +772,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       coverUpdatedAt={project.coverUpdatedAt}
                       progressRatio={progressRatio}
                     />
-                    {project.importedFrom ? (
+                    {selectionMode && isSelectable ? (
+                      <span
+                        className={`book-card__checkbox ${
+                          isSelected ? 'book-card__checkbox--checked' : ''
+                        }`}
+                        aria-hidden="true"
+                        data-testid={`book-select-checkbox-${project.id}`}
+                      >
+                        <Check size={14} strokeWidth={3} />
+                      </span>
+                    ) : project.importedFrom ? (
                       <span
                         className="book-card__imported-dot"
                         title={
@@ -655,7 +848,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         )}
       </main>
 
-      {projects.length > 0 &&
+      {!selectionMode &&
+        projects.length > 0 &&
         !(driveLibraryMode === 'shared' && driveAccessRole === 'reader') && (
           <button
             type="button"

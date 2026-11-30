@@ -21,6 +21,7 @@ import {
   rescanBookDriveFolder,
   shareLocalBooksIntoSharedLibrary,
   syncAllWithDrive,
+  syncMergedBookWithDrive,
   syncSingleProjectWithDrive,
   trashDriveFolder,
 } from '../drive/syncService';
@@ -677,6 +678,40 @@ export function useDriveSync({
     [reloadData, showToast],
   );
 
+  const handleSyncMergedBook = useCallback(
+    async (primaryProjectId: string, silent = true) => {
+      if (!canAutoSyncDrive()) return;
+      const activeSettings = settingsRef.current;
+      setIsSyncing(true);
+      setSyncStatusMessage('Syncing merged book to Google Drive…');
+      try {
+        const res = await syncMergedBookWithDrive(
+          primaryProjectId,
+          activeSettings,
+          (u) => setSyncStatusMessage(u.message),
+        );
+        if (res.rootFolderId !== activeSettings.driveRootFolderId) {
+          onUpdateSettings({
+            ...activeSettings,
+            driveRootFolderId: res.rootFolderId,
+          });
+        }
+        await reloadData();
+        if (!silent) {
+          showToast('Merged book synced to Google Drive');
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Could not sync merged book';
+        setSyncStatusMessage(msg);
+        if (!silent) showToast(msg);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [onUpdateSettings, reloadData, settingsRef, showToast],
+  );
+
   return {
     authState,
     isSyncing,
@@ -684,6 +719,7 @@ export function useDriveSync({
     isJoiningShare,
     handleSyncAll,
     handleSyncProject,
+    handleSyncMergedBook,
     handleSyncOrReconnectAll,
     handleSyncOrReconnectProject,
     handleRescanBookDrive,

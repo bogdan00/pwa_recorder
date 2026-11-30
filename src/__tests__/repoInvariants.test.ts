@@ -296,4 +296,19 @@ describe('Repository E2E, CUJ & ADR systemic invariants', () => {
     expect(pkg.scripts?.precheck).toContain('npm run test:perf');
     expect(deployYml).toContain('npm run test:perf');
   });
+
+  it('enforces compile-time Required<BookProject> and Required<Recording> field-preservation sentinel tests', () => {
+    const sentinelPath = path.join(
+      REPO_ROOT,
+      'src/__tests__/modelFieldPreservation.test.ts',
+    );
+    expect(
+      fs.existsSync(sentinelPath),
+      'src/__tests__/modelFieldPreservation.test.ts must exist to catch silent field loss whenever models.ts evolves',
+    ).toBe(true);
+    const src = fs.readFileSync(sentinelPath, 'utf8');
+    expect(src).toContain('Required<BookProject>');
+    expect(src).toContain('Required<Recording>');
+  });
 });
+
