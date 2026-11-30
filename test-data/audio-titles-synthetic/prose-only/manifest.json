@@ -1,0 +1,40 @@
+{
+  "bookTitle": "Synthetic Prose-Only Collection",
+  "language": "",
+  "cases": [
+    {
+      "id": "en-prose-only",
+      "audioFile": "en-prose-only.wav",
+      "expectedTitle": null,
+      "hasSpokenTitle": false,
+      "expectedLanguage": "en",
+      "groundTruth": "Once upon a time, when the valley was covered in mist, a young fox ran silently down to the silver brook to drink.",
+      "groundTruthChunks": [
+        {
+          "text": "Once upon a time, when the valley was covered in mist, a young fox ran silently down to the silver brook to drink.",
+          "timestamp": [
+            0.0,
+            7.98
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ro-prose-only",
+      "audioFile": "ro-prose-only.wav",
+      "expectedTitle": null,
+      "hasSpokenTitle": false,
+      "expectedLanguage": "ro",
+      "groundTruth": "A fost odată ca niciodată un mic pescăruș care zbura în fiecare dimineață deasupra mării albastre și liniștite.",
+      "groundTruthChunks": [
+        {
+          "text": "A fost odată ca niciodată un mic pescăruș care zbura în fiecare dimineață deasupra mării albastre și liniștite.",
+          "timestamp": [
+            0.0,
+            7.38
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "bookTitle": "The Lantern in the Woods",
+  "language": "en-US",
+  "cases": [
+    {
+      "id": "ch1-numbered",
+      "audioFile": "ch1-numbered.wav",
+      "expectedTitle": "Chapter 1: The Whispering Pines",
+      "hasSpokenTitle": true,
+      "expectedLanguage": "en",
+      "groundTruth": "Chapter 1: The Whispering Pines. The wind moved gently through the dark forest as Clara lifted her brass lantern.",
+      "groundTruthChunks": [
+        {
+          "text": "Chapter 1: The Whispering Pines.",
+          "timestamp": [
+            0.0,
+            3.28
+          ]
+        },
+        {
+          "text": "The wind moved gently through the dark forest as Clara lifted her brass lantern.",
+          "timestamp": [
+            4.48,
+            9.57
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ch2-single-word",
+      "audioFile": "ch2-single-word.wav",
+      "expectedTitle": "Lavender",
+      "hasSpokenTitle": true,
+      "expectedLanguage": "en",
+      "groundTruth": "Lavender. In the morning she found a tiny purple flower growing beside the stone wall.",
+      "groundTruthChunks": [
+        {
+          "text": "Lavender.",
+          "timestamp": [
+            0.0,
+            2.27
+          ]
+        },
+        {
+          "text": "In the morning she found a tiny purple flower growing beside the stone wall.",
+          "timestamp": [
+            3.67,
+            8.64
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ch3-prologue",
+      "audioFile": "ch3-prologue.wav",
+      "expectedTitle": "Prologue",
+      "hasSpokenTitle": true,
+      "expectedLanguage": "en",
+      "groundTruth": "Prologue. Long before the railway reached the valley, travellers followed the old river path.",
+      "groundTruthChunks": [
+        {
+          "text": "Prologue.",
+          "timestamp": [
+            0.0,
+            2.27
+          ]
+        },
+        {
+          "text": "Long before the railway reached the valley, travellers followed the old river path.",
+          "timestamp": [
+            3.47,
+            8.51
+          ]
+        }
+      ]
+    }
+  ]
+}

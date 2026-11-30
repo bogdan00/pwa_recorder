@@ -74,6 +74,8 @@ export const JOURNEY_IMPACT_RULES = [
       'src/components/SaveRecordingSheet.*',
       'vitest.ai-eval.config.ts',
       'scripts/runAiEval.mjs',
+      'test-data/audio-titles-synthetic/**',
+      '.github/workflows/ai-audio-eval.yml',
       'src/formal/specs/chapterTitleLifecycleSpec.ts',
       'src/formal/__tests__/chapterTitleLifecycle.*',
       'e2e/cuj-15-on-device-chapter-title.spec.ts',

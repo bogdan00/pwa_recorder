@@ -1,0 +1,73 @@
+name: On-Device AI Audio Evaluation (Path-Filtered)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/ai/**'
+      - 'src/components/SaveRecordingSheet.*'
+      - 'vitest.ai-eval.config.ts'
+      - 'scripts/runAiEval.mjs'
+      - 'test-data/audio-titles-synthetic/**'
+      - '.github/workflows/ai-audio-eval.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/ai/**'
+      - 'src/components/SaveRecordingSheet.*'
+      - 'vitest.ai-eval.config.ts'
+      - 'scripts/runAiEval.mjs'
+      - 'test-data/audio-titles-synthetic/**'
+      - '.github/workflows/ai-audio-eval.yml'
+  workflow_dispatch:
+    inputs:
+      subdir:
+        description: 'Directory or subdirectory hierarchy to evaluate'
+        required: false
+        default: 'test-data/audio-titles-synthetic'
+        type: string
+      model:
+        description: 'On-device Whisper model tier'
+        required: false
+        default: 'balanced'
+        type: choice
+        options:
+          - balanced
+          - accurate
+          - compact
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-audio-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ai-audio-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle (serves bundled transformers.js worker)
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run On-Device WASM Whisper Audio Eval on synthetic clips
+        env:
+          AI_EVAL_DIR: ${{ inputs.subdir || 'test-data/audio-titles-synthetic' }}
+          AI_EVAL_MODEL: ${{ inputs.model || 'balanced' }}
+        run: npm run test:ai-eval

@@ -2,22 +2,24 @@
 
 This directory contains StoryTape's **opt-in heavy audio evaluation suite** ([`chapterTitleAudio.eval.test.ts`](./chapterTitleAudio.eval.test.ts)). It is excluded from default `npm test` and `npm run precheck` so day-to-day CI stays fast.
 
-## Privacy Boundary
-Local real-voice test fixtures live under `test-data/audio-titles/`, which is **gitignored** (`.gitignore`) so personal family recordings are never committed to the repository.
+## Datasets & Privacy Boundary
+- **Committed synthetic audio fixtures (`test-data/audio-titles-synthetic/`)**: Realistic English & Romanian neural-TTS chapter openings and prose-only negative clips (`en-chapters/`, `ro-chapters/`, `prose-only/`). These are committed so every checkout, `.githooks/post-commit`, and the path-filtered GitHub Actions workflow ([`.github/workflows/ai-audio-eval.yml`](../../../.github/workflows/ai-audio-eval.yml)) can evaluate real browser WASM Whisper end-to-end with zero personal data exposure.
+- **Private local real-voice fixtures (`test-data/audio-titles/`)**: **Gitignored** (`.gitignore`) so personal family/Drive recordings never leave your machine, while still runnable anytime by passing the path to `npm run test:ai-eval`.
 
 ## Running & Scoping to a Directory or Subdirectory Hierarchy
 
-You can run against the full `test-data/audio-titles/` tree or scope to **any directory or subdirectory hierarchy** (positional path, `--dir`, or `AI_EVAL_DIR`):
+By default, commands evaluate `test-data/audio-titles-synthetic/`. You can scope to **any directory or subdirectory hierarchy** (positional path, `--dir`, or `AI_EVAL_DIR`):
 
 ```bash
 # Fast ground-truth extractor check (< 1s, zero WASM/Chromium)
 npm run test:ai-eval:fast
+npm run test:ai-eval:fast -- test-data/audio-titles-synthetic/ro-chapters
 npm run test:ai-eval:fast -- test-data/audio-titles/matilda
-npm run test:ai-eval:fast -- test-data/audio-titles/prose-only
 
 # Full real-audio Browser WASM Whisper evaluation (requires `npm run build` first)
 npm run test:ai-eval
-npm run test:ai-eval -- test-data/audio-titles/povestiri-de-craciun
+npm run test:ai-eval -- test-data/audio-titles-synthetic/en-chapters
+npm run test:ai-eval -- test-data/audio-titles-synthetic/prose-only
 npm run test:ai-eval -- --dir test-data/audio-titles/matilda --model accurate
 npm run test:ai-eval -- --dir ~/Drive/StoryTape/Matilda --model turbo
 ```

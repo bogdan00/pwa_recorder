@@ -3,11 +3,11 @@
  * Runner for the opt-in heavy On-Device Audio Chapter Title Evaluation Suite.
  *
  * Examples:
- *   npm run test:ai-eval                                       # All subdirs (WASM)
- *   npm run test:ai-eval -- test-data/audio-titles/matilda     # Single subdir (WASM)
- *   npm run test:ai-eval -- --dir test-data/audio-titles/povestiri-de-craciun --model accurate
- *   npm run test:ai-eval:fast                                  # Fast ground-truth extractor check (<1s)
- *   npm run test:ai-eval:fast -- test-data/audio-titles/prose-only
+ *   npm run test:ai-eval                                                 # All committed synthetic subdirs (WASM)
+ *   npm run test:ai-eval -- test-data/audio-titles-synthetic/en-chapters # Single subdir (WASM)
+ *   npm run test:ai-eval -- test-data/audio-titles/matilda --model accurate  # Private local Drive clips
+ *   npm run test:ai-eval:fast                                            # Fast ground-truth extractor check (<1s)
+ *   npm run test:ai-eval:fast -- test-data/audio-titles-synthetic/prose-only
  */
 
 import { spawnSync } from 'node:child_process';
@@ -21,7 +21,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 
 const args = process.argv.slice(2);
 let runWasm = false;
-let dirArg = process.env.AI_EVAL_DIR || 'test-data/audio-titles';
+let dirArg = process.env.AI_EVAL_DIR || 'test-data/audio-titles-synthetic';
 let modelArg = process.env.AI_EVAL_MODEL || 'balanced';
 const extraVitestArgs = [];
 

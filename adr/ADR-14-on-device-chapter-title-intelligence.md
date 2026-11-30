@@ -41,8 +41,12 @@ Implement a **post-capture, three-tier on-device intelligence pipeline** under `
    - Saving/encoding is never blocked by AI status.
 
 4. **User Control & Storage Hygiene**:
-   - Controlled by `AppSettings.autoChapterTitle: boolean` (default `false` so first-time mobile users never incur an unexpected ~38 MB download over cellular data; 1-tap opt-in chip in `SaveRecordingSheet` enables it immediately and persists the preference).
-   - Manageable in **Studio Settings → App** (toggle + InfoTip + **Clear On-Device AI Model Cache** action clearing `transformers-cache`).
+   - Controlled by `AppSettings.autoChapterTitle: 'auto' | 'on' | 'off'` (default `'auto'`, which runs zero-download built-in `LanguageModel` automatically when present and requires explicit 1-tap opt-in before downloading Whisper WASM weights) and `AppSettings.autoChapterTitleModel` (`balanced` default).
+   - Manageable in **Studio Settings → App** (toggle + InfoTip + model tier selector + **Clear On-Device AI Model Cache** action clearing `transformers-cache`).
+
+5. **Opt-In Scoped Audio Evaluation & Path-Filtered Remote CI ([`src/ai/__eval__/chapterTitleAudio.eval.test.ts`](../src/ai/__eval__/chapterTitleAudio.eval.test.ts), [`.github/workflows/ai-audio-eval.yml`](../.github/workflows/ai-audio-eval.yml))**:
+   - Excluded from default `npm test` and `deploy.yml` so unrelated PRs stay fast.
+   - Ships committed, privacy-safe neural-TTS fixtures under `test-data/audio-titles-synthetic/` (`en-chapters/`, `ro-chapters/`, `prose-only/`), evaluated automatically on GitHub Actions only when AI chapter-title files change (`.github/workflows/ai-audio-eval.yml`) and runnable locally on any scoped directory or subdirectory hierarchy (including gitignored private local Drive recordings under `test-data/audio-titles/`).
 
 ## System Invariants
 1. **Strict Zero-Audio-Upload Privacy**: Recorded audio PCM / WAV snippets are processed strictly inside browser memory (built-in `LanguageModel` or local Web Worker ONNX WASM/WebGPU). No audio bytes are ever sent over the network.

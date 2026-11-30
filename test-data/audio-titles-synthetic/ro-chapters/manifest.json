@@ -1,0 +1,54 @@
+{
+  "bookTitle": "Povești de Iarnă",
+  "language": "ro-RO",
+  "cases": [
+    {
+      "id": "ro-ch1-question",
+      "audioFile": "ro-ch1-question.wav",
+      "expectedTitle": "De ce întârzie Moș Crăciun?",
+      "hasSpokenTitle": true,
+      "expectedLanguage": "ro",
+      "groundTruth": "De ce întârzie Moș Crăciun? Într-o seară geroasă de decembrie, fulgii de zăpadă cădeau liniștit peste sat.",
+      "groundTruthChunks": [
+        {
+          "text": "De ce întârzie Moș Crăciun?",
+          "timestamp": [
+            0.0,
+            3.04
+          ]
+        },
+        {
+          "text": "Într-o seară geroasă de decembrie, fulgii de zăpadă cădeau liniștit peste sat.",
+          "timestamp": [
+            4.44,
+            10.06
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ro-ch2-numbered",
+      "audioFile": "ro-ch2-numbered.wav",
+      "expectedTitle": "Capitolul 2: Steaua de argint",
+      "hasSpokenTitle": true,
+      "expectedLanguage": "ro",
+      "groundTruth": "Capitolul 2: Steaua de argint. Pe acoperișul școlii se așternuse deja un strat gros de omăt proaspăt.",
+      "groundTruthChunks": [
+        {
+          "text": "Capitolul 2: Steaua de argint.",
+          "timestamp": [
+            0.0,
+            3.83
+          ]
+        },
+        {
+          "text": "Pe acoperișul școlii se așternuse deja un strat gros de omăt proaspăt.",
+          "timestamp": [
+            5.13,
+            9.88
+          ]
+        }
+      ]
+    }
+  ]
+}
