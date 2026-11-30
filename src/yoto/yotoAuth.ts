@@ -37,7 +37,8 @@ export const DEFAULT_YOTO_CLIENT_ID = 'tpc_29841xBuigFLeAWkgRXNwp';
 export const YOTO_AUTH_AUTHORIZE_URL = 'https://login.yotoplay.com/authorize';
 export const YOTO_AUTH_TOKEN_URL = 'https://login.yotoplay.com/oauth/token';
 export const YOTO_API_AUDIENCE = 'https://api.yotoplay.com';
-export const YOTO_OAUTH_SCOPES = 'user:content:manage offline_access';
+export const YOTO_OAUTH_SCOPES =
+  'user:content:manage family:library:view family:devices:view family:devices:control offline_access';
 
 const YOTO_AUTH_STORAGE_KEY = 'storytape.yotoAuth.v1';
 const YOTO_PKCE_STORAGE_KEY = 'storytape.yotoPkce.v1';

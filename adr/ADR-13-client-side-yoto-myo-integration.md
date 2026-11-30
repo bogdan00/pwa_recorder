@@ -17,16 +17,18 @@ Integrate directly with the official **Yoto Developer API** (`https://login.yoto
    - Uses a Yoto **Public Client** (`client_id` configured via `VITE_YOTO_CLIENT_ID` build default, never exposing raw Client ID inputs or user passwords in the UI).
    - Generates PKCE `code_verifier` / `code_challenge` (`S256`) and audio SHA-256 hashes using native Web Crypto (`crypto.subtle`)—zero new npm dependencies.
    - Uses a **same-window redirect flow** through [`public/yoto-callback.html`](../public/yoto-callback.html) (`https://<origin><BASE_URL>yoto-callback.html`) rather than `window.open()` popups, avoiding iOS standalone PWA `SFSafariViewController` `window.opener === null` / isolated storage failures.
-   - Requests only `user:content:manage offline_access`.
+   - Requests `user:content:manage family:library:view family:devices:view family:devices:control offline_access`.
    - Persists `{ accessToken, refreshToken, expiresAt }` in `localStorage` (`storytape.yotoAuth.v1`) and deduplicates concurrent refreshes so Yoto's **single-use rotating refresh tokens** are never raced or invalidated by parallel callers.
+   - Retries once after rotating the refresh token on both HTTP `401` and Yoto's expired-JWT `403 { error: { code: "unauthorized" } }` response (while preserving missing-scope `403 forbidden` errors).
    - Preserves `refreshToken` on transient offline/network/5xx errors; clears tokens only on explicit revocation (`400`/`401` `invalid_grant`) or user sign-out.
 
-2. **Direct browser-to-Yoto MYO upload & transcoding pipeline ([`src/yoto/yotoClient.ts`](../src/yoto/yotoClient.ts), [`src/yoto/yotoUploadService.ts`](../src/yoto/yotoUploadService.ts))**:
+2. **Direct browser-to-Yoto MYO upload, 16×16 cover icon & player playback ([`src/yoto/yotoClient.ts`](../src/yoto/yotoClient.ts), [`src/yoto/yotoUploadService.ts`](../src/yoto/yotoUploadService.ts))**:
    - Validates Yoto MYO limits pre-flight (≤ 100 tracks, ≤ 100 MB / ≤ 60 min per track, ≤ 500 MB total).
-   - Uploads book cover art as raw binary (`POST /media/coverImage/user/me/upload?autoconvert=true&coverType=default`).
-   - Uploads each chapter via `GET /media/transcode/audio/uploadUrl` → `PUT <presignedUrl>` (with clean MIME `Content-Type` stripped of codec parameters) → polls `GET /media/upload/{uploadId}/transcoded?loudnorm=false` until `transcodedSha256` is returned.
+   - Uploads book cover art as raw binary (`POST /media/coverImage/user/me/upload?autoconvert=true&coverType=default`) and best-effort converts it into a 16×16 pixel-art LED matrix icon (`POST /media/displayIcons/user/me/upload?autoConvert=true`).
+   - Uploads each chapter via `GET /media/transcode/audio/uploadUrl` → `PUT <presignedUrl>` (with clean MIME `Content-Type` stripped of codec parameters) → polls `GET /media/upload/{uploadId}/transcoded?loudnorm=<true|false>` until `transcodedSha256` is returned.
    - Caches `{ yotoTranscodedSha256, yotoSourceFingerprint, yotoTranscodedMeta }` per chapter in IndexedDB so subsequent updates skip re-uploading unchanged chapters.
-   - Persists `yotoCardId` on [`BookProject`](../src/types/models.ts) (and `DriveProjectMetadataFile`) so subsequent pushes update the existing Yoto playlist **in place** (`POST /content` with `cardId`), automatically updating any already-linked physical MYO card without re-tapping NFC.
+   - Persists `yotoCardId` on [`BookProject`](../src/types/models.ts) (preserved across Google Drive pulls) so subsequent pushes update the existing Yoto playlist **in place** (`POST /content` with `cardId`), or lets users replace any existing playlist from `GET /content/mine`.
+   - Lists family Yoto Players (`GET /device-v2/devices/mine`) and supports 1-tap remote playback (`POST /device-v2/{deviceId}/command/card/start` with `https://yoto.io/{cardId}`) and stop (`card/stop`) directly from the upload sheet.
 
 3. **History-backed mobile bottom sheet ([`src/components/YotoUploadSheet.tsx`](../src/components/YotoUploadSheet.tsx))**:
    - Registered as `{ kind: 'yoto-upload', projectId }` in [`src/navigation/appHistory.ts`](../src/navigation/appHistory.ts) per [ADR-12](./ADR-12-history-backed-navigation-and-overlay-stack.md).

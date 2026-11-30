@@ -12,6 +12,8 @@ test.describe('CUJ-13: Send & Update Audiobook on Yoto Make Your Own (MYO)', () 
     let audioUploadUrlCount = 0;
     let audioPutCount = 0;
     let coverUploadCount = 0;
+    let iconUploadCount = 0;
+    const playCommands: Array<{ deviceId: string; uri: string }> = [];
     const savedCards: Array<Record<string, unknown>> = [];
 
     // Mock Yoto OAuth token endpoint
@@ -44,6 +46,62 @@ test.describe('CUJ-13: Send & Update Audiobook on Yoto Make Your Own (MYO)', () 
               mediaUrl: 'https://card-content.aws.fooropa.com/pub/cover-media-1',
             },
           }),
+        });
+        return;
+      }
+
+      if (url.includes('/media/displayIcons/user/me/upload') && method === 'POST') {
+        iconUploadCount += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            displayIcon: {
+              mediaId: 'cover-icon-16x16',
+            },
+          }),
+        });
+        return;
+      }
+
+      if (url.endsWith('/content/mine') && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            cards: [
+              { cardId: 'OLD99', title: 'Existing Car Ride Mix' },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (url.endsWith('/device-v2/devices/mine') && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            devices: [
+              {
+                deviceId: 'dev-mini-1',
+                name: "Leo's Yoto Mini",
+                online: true,
+                deviceType: 'mini',
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (url.includes('/device-v2/dev-mini-1/command/card/start') && method === 'POST') {
+        const body = req.postDataJSON() as { uri?: string };
+        playCommands.push({ deviceId: 'dev-mini-1', uri: body.uri || '' });
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ status: 'ok' }),
         });
         return;
       }
@@ -202,19 +260,30 @@ test.describe('CUJ-13: Send & Update Audiobook on Yoto Make Your Own (MYO)', () 
     // Callback redirects back to app root, exchanges code, strips query params, and reopens Yoto sheet on the book
     await expect(page.getByTestId('yoto-upload-sheet')).toBeVisible();
     await expect(page.getByTestId('yoto-summary-card')).toBeVisible();
+    await expect(page.getByTestId('yoto-mode-existing')).toBeVisible();
     await expect
       .poll(() => page.evaluate(() => window.location.search))
       .toBe('');
 
-    // 4. Upload new MYO playlist
+    // 4. Upload new MYO playlist and play it directly on Leo's Yoto Mini
     await page.locator('#yoto-start-upload-btn').click();
     await expect(page.getByTestId('yoto-upload-success')).toBeVisible();
     await expect(page.getByTestId('yoto-card-id-badge')).toContainText('YT123');
 
     expect(coverUploadCount).toBe(1);
+    expect(iconUploadCount).toBe(1);
     expect(audioUploadUrlCount).toBe(1);
     expect(audioPutCount).toBe(1);
     expect(savedCards).toHaveLength(1);
+
+    await expect(page.getByTestId('yoto-devices-card')).toBeVisible();
+    await page.getByTestId('yoto-play-device-dev-mini-1').click();
+    await expect(page.getByTestId('yoto-device-status')).toContainText(
+      "Started playback on Leo's Yoto Mini",
+    );
+    expect(playCommands).toEqual([
+      { deviceId: 'dev-mini-1', uri: 'https://yoto.io/YT123' },
+    ]);
 
     // Close sheet and confirm book hero displays Yoto linked badge
     await page.getByRole('button', { name: 'Done' }).click();

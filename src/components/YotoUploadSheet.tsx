@@ -3,16 +3,28 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  ListMusic,
   Loader2,
+  Play,
   Radio,
   RefreshCw,
+  Speaker,
+  Square,
   Upload,
   X,
 } from 'lucide-react';
 import type { BookProject, Recording } from '../types/models';
 import { formatBytes, formatHumanDuration } from '../utils/format';
 import { type YotoAuthState, yotoAuth } from '../yoto/yotoAuth';
-import { YotoApiError } from '../yoto/yotoClient';
+import {
+  YotoApiError,
+  type YotoCardSummary,
+  type YotoDeviceSummary,
+  listMyDevices,
+  listMyPlaylists,
+  playCardOnDevice,
+  stopDevicePlayback,
+} from '../yoto/yotoClient';
 import {
   type UploadBookToYotoResult,
   type YotoUploadProgress,
@@ -40,7 +52,7 @@ function describeProgress(progress: YotoUploadProgress): string {
     case 'preparing':
       return 'Preparing audiobook for Yoto…';
     case 'uploading_cover':
-      return 'Uploading book cover artwork…';
+      return 'Uploading book cover artwork & 16×16 pixel icon…';
     case 'downloading_chapter':
       return `Downloading chapter ${stepNum}/${progress.totalChapters} from Drive: ${progress.currentChapterName}`;
     case 'uploading_chapter':
@@ -68,7 +80,7 @@ function progressPercent(progress: YotoUploadProgress | null): number {
       : progress.phase === 'uploading_chapter'
         ? 0.5
         : 0.8;
-  return Math.min(92, Math.round(12 + ((doneFraction + subStep / total) * 80)));
+  return Math.min(92, Math.round(12 + (doneFraction + subStep / total) * 80));
 }
 
 export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
@@ -80,13 +92,21 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
   onClose,
   onUploadComplete,
 }) => {
-  const [mode, setMode] = useState<'update' | 'create'>('create');
+  const [mode, setMode] = useState<'update' | 'create' | 'existing'>('create');
+  const [selectedExistingCardId, setSelectedExistingCardId] = useState<string>('');
+  const [loudnorm, setLoudnorm] = useState(false);
+  const [myPlaylists, setMyPlaylists] = useState<YotoCardSummary[]>([]);
+  const [devices, setDevices] = useState<YotoDeviceSummary[]>([]);
+  const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
+  const [deviceStatusMsg, setDeviceStatusMsg] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [progress, setProgress] = useState<YotoUploadProgress | null>(null);
   const [result, setResult] = useState<UploadBookToYotoResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [needsReconnect, setNeedsReconnect] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+
+  const isConnected = yotoAuthState.status === 'connected';
 
   useEffect(() => {
     if (!open || !project) {
@@ -97,16 +117,53 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
       setResult(null);
       setErrorMessage(null);
       setNeedsReconnect(false);
+      setDeviceStatusMsg(null);
+      setActiveDeviceId(null);
       return;
     }
     setMode(project.yotoCardId ? 'update' : 'create');
     setResult(null);
     setErrorMessage(null);
     setNeedsReconnect(false);
+    setDeviceStatusMsg(null);
     // Intentionally omit project.yotoCardId so saving yotoCardId on completion
     // does not clear the upload success screen.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, project?.id]);
+
+  // Fetch existing MYO playlists + family Yoto Players when connected
+  useEffect(() => {
+    if (!open || !project || !isConnected) {
+      return;
+    }
+    const controller = new AbortController();
+    void listMyPlaylists(controller.signal)
+      .then((cards) => {
+        if (controller.signal.aborted) return;
+        setMyPlaylists(cards);
+        const firstOther = cards.find((c) => c.cardId !== project.yotoCardId);
+        if (firstOther && !selectedExistingCardId) {
+          setSelectedExistingCardId(firstOther.cardId);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: user can still create or update linked playlist
+      });
+
+    void listMyDevices(controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setDevices(list);
+      })
+      .catch(() => {
+        // Non-blocking: device playback controls simply hide if unavailable
+      });
+
+    return () => {
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, project?.id, isConnected]);
 
   const ordered = useMemo(
     () => [...recordings].sort((a, b) => a.orderIndex - b.orderIndex),
@@ -120,7 +177,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
     for (const rec of ordered) {
       totalMs += rec.durationMs;
       totalBytes += rec.fileSizeBytes;
-      if (isChapterCachedForYoto(rec)) {
+      if (isChapterCachedForYoto(rec, loudnorm)) {
         cachedCount += 1;
       }
     }
@@ -130,14 +187,15 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
       cachedCount,
       freshCount: ordered.length - cachedCount,
     };
-  }, [ordered]);
+  }, [ordered, loudnorm]);
 
   const warnings = useMemo(() => validateYotoMyoLimits(ordered), [ordered]);
 
   if (!open || !project) return null;
 
-  const isConnected = yotoAuthState.status === 'connected';
   const hasLinkedCard = Boolean(project.yotoCardId);
+  const otherPlaylists = myPlaylists.filter((c) => c.cardId !== project.yotoCardId);
+  const playableCardId = result?.cardId ?? project.yotoCardId ?? null;
 
   const handleConnect = () => {
     void yotoAuth.startSignIn({ returnProjectId: project.id });
@@ -145,6 +203,40 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
 
   const handleCancelUpload = () => {
     abortRef.current?.abort();
+  };
+
+  const handlePlayOnDevice = async (device: YotoDeviceSummary, cardId: string) => {
+    setActiveDeviceId(device.deviceId);
+    setDeviceStatusMsg(null);
+    try {
+      await playCardOnDevice(device.deviceId, cardId);
+      setDeviceStatusMsg(`Started playback on ${device.name}.`);
+    } catch (err) {
+      setDeviceStatusMsg(
+        err instanceof Error
+          ? err.message
+          : `Could not start playback on ${device.name}.`,
+      );
+    } finally {
+      setActiveDeviceId(null);
+    }
+  };
+
+  const handleStopOnDevice = async (device: YotoDeviceSummary) => {
+    setActiveDeviceId(device.deviceId);
+    setDeviceStatusMsg(null);
+    try {
+      await stopDevicePlayback(device.deviceId);
+      setDeviceStatusMsg(`Stopped playback on ${device.name}.`);
+    } catch (err) {
+      setDeviceStatusMsg(
+        err instanceof Error
+          ? err.message
+          : `Could not stop playback on ${device.name}.`,
+      );
+    } finally {
+      setActiveDeviceId(null);
+    }
   };
 
   const handleStartUpload = async () => {
@@ -156,11 +248,19 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
     setNeedsReconnect(false);
     setResult(null);
 
+    const targetCardId =
+      mode === 'update' && project.yotoCardId
+        ? project.yotoCardId
+        : mode === 'existing' && selectedExistingCardId
+          ? selectedExistingCardId
+          : null;
+
     try {
       const uploadResult = await uploadBookToYoto({
         project,
         recordings: ordered,
-        targetCardId: mode === 'update' && project.yotoCardId ? project.yotoCardId : null,
+        targetCardId,
+        loudnorm,
         ensureRecordingBlob,
         onProgress: setProgress,
         signal: controller.signal,
@@ -170,7 +270,10 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setErrorMessage('Upload cancelled.');
-      } else if (err instanceof YotoApiError && err.status === 401) {
+      } else if (
+        err instanceof YotoApiError &&
+        (err.status === 401 || (err.status === 403 && err.code === 'unauthorized'))
+      ) {
         setNeedsReconnect(true);
         setErrorMessage(
           'Your Yoto session expired. Reconnect your Yoto account to continue.',
@@ -186,6 +289,71 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
       abortRef.current = null;
       setIsUploading(false);
     }
+  };
+
+  const renderDevicePlayersSection = (cardId: string) => {
+    if (devices.length === 0) return null;
+    return (
+      <div className="yoto-card" data-testid="yoto-devices-card">
+        <div className="yoto-card__title">
+          <Speaker size={16} />
+          <span>Play directly on a Yoto Player</span>
+        </div>
+        <div className="yoto-devices">
+          {devices.map((device) => {
+            const busy = activeDeviceId === device.deviceId;
+            return (
+              <div
+                key={device.deviceId}
+                className="yoto-device-row"
+                data-testid={`yoto-device-${device.deviceId}`}
+              >
+                <div className="yoto-device-row__info">
+                  <span
+                    className={`yoto-device-dot ${device.online ? 'yoto-device-dot--online' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="yoto-device-row__name">
+                    {device.name}
+                    {!device.online ? ' (Offline)' : ''}
+                  </span>
+                </div>
+                <div className="yoto-device-row__actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy || !device.online}
+                    data-testid={`yoto-play-device-${device.deviceId}`}
+                    onClick={() => void handlePlayOnDevice(device, cardId)}
+                  >
+                    {busy ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Play size={13} />
+                    )}
+                    Play
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={busy || !device.online}
+                    aria-label={`Stop playback on ${device.name}`}
+                    onClick={() => void handleStopOnDevice(device)}
+                  >
+                    <Square size={13} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        {deviceStatusMsg && (
+          <p className="yoto-card__copy" role="status" data-testid="yoto-device-status">
+            {deviceStatusMsg}
+          </p>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -227,9 +395,9 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
                 <span>Connect your Yoto account</span>
               </div>
               <p className="yoto-card__copy">
-                Sign in directly with Yoto to create a Make Your Own playlist from
-                this audiobook&apos;s chapters and cover art. Your audio uploads
-                straight from this device to Yoto—no intermediary server.
+                Sign in directly with Yoto to create Make Your Own playlists,
+                generate 16×16 cover icons, and start playback on your Yoto
+                Players—straight from this device with no intermediary server.
               </p>
               {errorMessage && (
                 <p className="yoto-card__copy" role="alert">
@@ -249,65 +417,69 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
               </button>
             </div>
           ) : result ? (
-            <div
-              className="yoto-card yoto-card--success"
-              data-testid="yoto-upload-success"
-            >
-              <div className="yoto-card__row">
-                <div className="yoto-card__title">
-                  <CheckCircle2 size={18} />
-                  <span>
-                    {result.updatedExisting
-                      ? 'Yoto playlist updated'
-                      : 'Yoto playlist created'}
+            <>
+              <div
+                className="yoto-card yoto-card--success"
+                data-testid="yoto-upload-success"
+              >
+                <div className="yoto-card__row">
+                  <div className="yoto-card__title">
+                    <CheckCircle2 size={18} />
+                    <span>
+                      {result.updatedExisting
+                        ? 'Yoto playlist updated'
+                        : 'Yoto playlist created'}
+                    </span>
+                  </div>
+                  <span className="badge badge-sage" data-testid="yoto-card-id-badge">
+                    ID: {result.cardId}
                   </span>
                 </div>
-                <span className="badge badge-sage" data-testid="yoto-card-id-badge">
-                  ID: {result.cardId}
-                </span>
+
+                <p className="yoto-card__copy">
+                  {result.totalChapters}{' '}
+                  {result.totalChapters === 1 ? 'chapter' : 'chapters'} synced (
+                  {result.uploadedChapters} uploaded
+                  {result.reusedChapters > 0
+                    ? `, ${result.reusedChapters} unchanged reused`
+                    : ''}
+                  ).
+                </p>
+
+                <ol className="yoto-next-steps">
+                  <li>
+                    Open the <strong>Yoto app</strong> on your phone →{' '}
+                    <strong>Library → My Playlists</strong>.
+                  </li>
+                  <li>
+                    {result.updatedExisting
+                      ? 'Any MYO card already linked to this playlist will sync automatically over Wi-Fi.'
+                      : 'Tap the playlist → Link to a Card → tap your blank MYO card to your phone.'}
+                  </li>
+                </ol>
+
+                <div className="yoto-actions__row">
+                  <a
+                    href={YOTO_PLAYLISTS_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-secondary"
+                  >
+                    <ExternalLink size={15} />
+                    Open Yoto Playlists
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={onClose}
+                  >
+                    Done
+                  </button>
+                </div>
               </div>
 
-              <p className="yoto-card__copy">
-                {result.totalChapters}{' '}
-                {result.totalChapters === 1 ? 'chapter' : 'chapters'} synced (
-                {result.uploadedChapters} uploaded
-                {result.reusedChapters > 0
-                  ? `, ${result.reusedChapters} unchanged reused`
-                  : ''}
-                ).
-              </p>
-
-              <ol className="yoto-next-steps">
-                <li>
-                  Open the <strong>Yoto app</strong> on your phone →{' '}
-                  <strong>Library → My Playlists</strong>.
-                </li>
-                <li>
-                  {result.updatedExisting
-                    ? 'Any MYO card already linked to this playlist will sync automatically over Wi-Fi.'
-                    : 'Tap the playlist → Link to a Card → tap your blank MYO card to your phone.'}
-                </li>
-              </ol>
-
-              <div className="yoto-actions__row">
-                <a
-                  href={YOTO_PLAYLISTS_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-secondary"
-                >
-                  <ExternalLink size={15} />
-                  Open Yoto Playlists
-                </a>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={onClose}
-                >
-                  Done
-                </button>
-              </div>
-            </div>
+              {renderDevicePlayersSection(result.cardId)}
+            </>
           ) : (
             <>
               <div className="yoto-card" data-testid="yoto-summary-card">
@@ -327,7 +499,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
                     <span>{formatHumanDuration(summary.totalMs)}</span>
                   )}
                   <span>{formatBytes(summary.totalBytes)}</span>
-                  {project.hasCover && <span>Includes cover art</span>}
+                  {project.hasCover && <span>Cover + 16×16 icon</span>}
                 </div>
                 {summary.cachedCount > 0 && (
                   <p className="yoto-card__copy" data-testid="yoto-incremental-hint">
@@ -338,28 +510,34 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
                 )}
               </div>
 
-              {hasLinkedCard && (
-                <div className="yoto-mode-group" role="radiogroup" aria-label="Yoto playlist target">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={mode === 'update'}
-                    disabled={isUploading}
-                    className={`yoto-mode-option ${mode === 'update' ? 'yoto-mode-option--active' : ''}`}
-                    data-testid="yoto-mode-update"
-                    onClick={() => setMode('update')}
-                  >
-                    <RefreshCw size={16} />
-                    <span className="yoto-mode-option__body">
-                      <span className="yoto-mode-option__label">
-                        Update linked playlist ({project.yotoCardId})
+              {(hasLinkedCard || otherPlaylists.length > 0) && (
+                <div
+                  className="yoto-mode-group"
+                  role="radiogroup"
+                  aria-label="Yoto playlist target"
+                >
+                  {hasLinkedCard && (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={mode === 'update'}
+                      disabled={isUploading}
+                      className={`yoto-mode-option ${mode === 'update' ? 'yoto-mode-option--active' : ''}`}
+                      data-testid="yoto-mode-update"
+                      onClick={() => setMode('update')}
+                    >
+                      <RefreshCw size={16} />
+                      <span className="yoto-mode-option__body">
+                        <span className="yoto-mode-option__label">
+                          Update linked playlist ({project.yotoCardId})
+                        </span>
+                        <span className="yoto-mode-option__hint">
+                          Updates in place—already linked MYO cards sync
+                          automatically without re-tapping NFC.
+                        </span>
                       </span>
-                      <span className="yoto-mode-option__hint">
-                        Updates in place—already linked MYO cards sync automatically
-                        without re-tapping NFC.
-                      </span>
-                    </span>
-                  </button>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -376,13 +554,78 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
                         Create a new MYO playlist
                       </span>
                       <span className="yoto-mode-option__hint">
-                        Creates a separate playlist in your Yoto library and links
-                        this book to the new ID.
+                        Creates a new playlist in your Yoto library and links
+                        this book to it.
                       </span>
                     </span>
                   </button>
+
+                  {otherPlaylists.length > 0 && (
+                    <div
+                      role="radio"
+                      aria-checked={mode === 'existing'}
+                      tabIndex={0}
+                      className={`yoto-mode-option ${mode === 'existing' ? 'yoto-mode-option--active' : ''}`}
+                      data-testid="yoto-mode-existing"
+                      onClick={() => {
+                        if (!isUploading) setMode('existing');
+                      }}
+                      onKeyDown={(e) => {
+                        if ((e.key === 'Enter' || e.key === ' ') && !isUploading) {
+                          e.preventDefault();
+                          setMode('existing');
+                        }
+                      }}
+                    >
+                      <ListMusic size={16} />
+                      <span className="yoto-mode-option__body">
+                        <span className="yoto-mode-option__label">
+                          Replace an existing MYO playlist
+                        </span>
+                        <span className="yoto-mode-option__hint">
+                          Overwrite another playlist in your Yoto library in place.
+                        </span>
+                        {mode === 'existing' && (
+                          <select
+                            aria-label="Choose existing Yoto playlist"
+                            className="yoto-select"
+                            data-testid="yoto-existing-select"
+                            value={selectedExistingCardId}
+                            disabled={isUploading}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              setSelectedExistingCardId(e.target.value)
+                            }
+                          >
+                            {otherPlaylists.map((card) => (
+                              <option key={card.cardId} value={card.cardId}>
+                                {card.title} ({card.cardId})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
+
+              <label className="yoto-toggle-row">
+                <span className="yoto-toggle-row__text">
+                  <span className="yoto-toggle-row__label">
+                    Normalize volume for Yoto Player
+                  </span>
+                  <span className="yoto-toggle-row__hint">
+                    Evens out quiet voice recordings to match standard Yoto cards.
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={loudnorm}
+                  disabled={isUploading}
+                  onChange={(e) => setLoudnorm(e.target.checked)}
+                />
+              </label>
 
               {warnings.length > 0 && (
                 <div
@@ -451,16 +694,23 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
                     type="button"
                     id="yoto-start-upload-btn"
                     className="btn btn-primary"
-                    disabled={ordered.length === 0}
+                    disabled={
+                      ordered.length === 0 ||
+                      (mode === 'existing' && !selectedExistingCardId)
+                    }
                     onClick={() => void handleStartUpload()}
                   >
                     <Upload size={16} />
                     {mode === 'update' && hasLinkedCard
                       ? 'Update Yoto Playlist'
-                      : 'Upload to Yoto'}
+                      : mode === 'existing'
+                        ? 'Replace Yoto Playlist'
+                        : 'Upload to Yoto'}
                   </button>
                 )}
               </div>
+
+              {playableCardId && renderDevicePlayersSection(playableCardId)}
             </>
           )}
         </div>

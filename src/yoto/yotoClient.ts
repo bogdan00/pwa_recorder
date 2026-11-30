@@ -112,6 +112,21 @@ export interface YotoCardSummary {
   };
 }
 
+export interface YotoDeviceSummary {
+  deviceId: string;
+  name: string;
+  description?: string;
+  online: boolean;
+  deviceType?: string;
+}
+
+export interface YotoDisplayIconUploadResponse {
+  displayIcon: {
+    mediaId: string;
+    url?: string;
+  };
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new DOMException('Upload cancelled', 'AbortError');
@@ -151,6 +166,18 @@ async function parseErrorMessage(response: Response): Promise<{
   return { message: text.slice(0, 240) };
 }
 
+async function isExpiredTokenResponse(response: Response): Promise<boolean> {
+  if (response.status === 401) return true;
+  if (response.status === 403) {
+    // Yoto API returns 403 {"error":{"code":"unauthorized"}} for expired JWTs
+    // (distinct from missing-scope 403s which use "forbidden")
+    const cloned = response.clone();
+    const { code } = await parseErrorMessage(cloned);
+    return code === 'unauthorized';
+  }
+  return false;
+}
+
 async function authorizedFetch(
   url: string,
   init: RequestInit,
@@ -176,8 +203,8 @@ async function authorizedFetch(
 
   let response = await makeRequest(token);
 
-  // Retry once on 401 after rotating refresh token
-  if (response.status === 401 && !explicitToken) {
+  // Retry once on 401 or 403 unauthorized after rotating refresh token
+  if (!explicitToken && (await isExpiredTokenResponse(response))) {
     const refreshed = await yotoAuth.ensureValidAccessToken(true);
     if (refreshed) {
       response = await makeRequest(refreshed);
@@ -336,6 +363,41 @@ export async function uploadCoverImage(
   return data.coverImage.mediaUrl;
 }
 
+/**
+ * Uploads an image as a 16x16 pixel-art display icon for the Yoto Player LED matrix.
+ * Returns a `yoto:#<mediaId>` reference.
+ */
+export async function uploadDisplayIcon(
+  blob: Blob,
+  filename = 'book-cover',
+  signal?: AbortSignal,
+): Promise<string> {
+  const cleanType =
+    blob.type && blob.type.startsWith('image/')
+      ? blob.type.split(';')[0].trim()
+      : 'image/png';
+  const url = new URL(`${YOTO_API_BASE}/media/displayIcons/user/me/upload`);
+  url.searchParams.set('autoConvert', 'true');
+  url.searchParams.set('filename', filename.slice(0, 60));
+
+  const response = await authorizedFetch(url.toString(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': cleanType,
+      Accept: 'application/json',
+    },
+    body: blob,
+    signal,
+  });
+
+  const data = (await response.json()) as YotoDisplayIconUploadResponse;
+  const mediaId = data?.displayIcon?.mediaId;
+  if (!mediaId) {
+    throw new YotoApiError('Yoto did not return a display icon mediaId.', 502);
+  }
+  return `yoto:#${mediaId}`;
+}
+
 export async function listMyPlaylists(
   signal?: AbortSignal,
 ): Promise<YotoCardSummary[]> {
@@ -391,4 +453,93 @@ export async function savePlaylist(
     throw new YotoApiError('Yoto did not return a playlist cardId.', 502);
   }
   return { cardId, card: card ?? { ...payload, cardId } };
+}
+
+export async function deletePlaylist(
+  cardId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await authorizedFetch(
+    `${YOTO_API_BASE}/content/${encodeURIComponent(cardId)}`,
+    {
+      method: 'DELETE',
+      headers: { Accept: 'application/json' },
+      signal,
+    },
+  );
+}
+
+export async function listMyDevices(
+  signal?: AbortSignal,
+): Promise<YotoDeviceSummary[]> {
+  const response = await authorizedFetch(
+    `${YOTO_API_BASE}/device-v2/devices/mine`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal,
+    },
+  );
+  const data = (await response.json()) as {
+    devices?: Array<{
+      deviceId?: string;
+      name?: string;
+      description?: string;
+      online?: boolean;
+      deviceType?: string;
+    }>;
+  };
+  if (!Array.isArray(data?.devices)) return [];
+  return data.devices
+    .filter((d): d is typeof d & { deviceId: string } => Boolean(d.deviceId))
+    .map((d) => ({
+      deviceId: d.deviceId,
+      name: d.name?.trim() || d.description?.trim() || 'Yoto Player',
+      description: d.description,
+      online: Boolean(d.online),
+      deviceType: d.deviceType,
+    }));
+}
+
+export async function playCardOnDevice(
+  deviceId: string,
+  cardId: string,
+  options?: { chapterKey?: string; trackKey?: string; signal?: AbortSignal },
+): Promise<void> {
+  const body: Record<string, unknown> = {
+    uri: `https://yoto.io/${cardId}`,
+  };
+  if (options?.chapterKey) body.chapterKey = options.chapterKey;
+  if (options?.trackKey) body.trackKey = options.trackKey;
+
+  await authorizedFetch(
+    `${YOTO_API_BASE}/device-v2/${encodeURIComponent(deviceId)}/command/card/start`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: options?.signal,
+    },
+  );
+}
+
+export async function stopDevicePlayback(
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await authorizedFetch(
+    `${YOTO_API_BASE}/device-v2/${encodeURIComponent(deviceId)}/command/card/stop`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({}),
+      signal,
+    },
+  );
 }

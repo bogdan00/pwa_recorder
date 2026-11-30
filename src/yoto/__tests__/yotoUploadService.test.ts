@@ -139,6 +139,17 @@ describe('yotoUploadService', () => {
         );
       }
 
+      if (url.includes('/media/displayIcons/user/me/upload') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            displayIcon: {
+              mediaId: 'cover-icon-16x16',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
       if (url.includes('/media/transcode/audio/uploadUrl') && method === 'GET') {
         uploadUrlCalls += 1;
         return new Response(
@@ -249,6 +260,13 @@ describe('yotoUploadService', () => {
     expect(uploadUrlCalls).toBe(1);
     expect(putAudioCalls).toBe(1);
 
+    const firstBody = contentPayloads[0] as {
+      content: { chapters: Array<{ display: { icon16x16: string } }> };
+    };
+    expect(firstBody.content.chapters[0].display.icon16x16).toBe(
+      'yoto:#cover-icon-16x16',
+    );
+
     const savedProject = await getProject(book.id);
     expect(savedProject?.yotoCardId).toBe('CARD1');
 
@@ -275,7 +293,8 @@ describe('yotoUploadService', () => {
     expect(uploadUrlCalls).toBe(2);
     expect(putAudioCalls).toBe(2);
 
-    // Second POST /content must include cardId, userId, and preserve Chapter 1's custom icon
+    // Second POST /content must include cardId, userId, preserve Chapter 1's custom icon,
+    // and use the auto-converted cover icon for Chapter 2
     const updateBody = contentPayloads[1] as {
       cardId?: string;
       userId?: string;
@@ -286,6 +305,9 @@ describe('yotoUploadService', () => {
     expect(updateBody.content.chapters).toHaveLength(2);
     expect(updateBody.content.chapters[0].display.icon16x16).toBe(
       'yoto:#custom-icon-preserved',
+    );
+    expect(updateBody.content.chapters[1].display.icon16x16).toBe(
+      'yoto:#cover-icon-16x16',
     );
   });
 });

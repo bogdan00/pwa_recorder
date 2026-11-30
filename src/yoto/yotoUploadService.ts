@@ -21,6 +21,7 @@ import {
   savePlaylist,
   uploadAudioBinary,
   uploadCoverImage,
+  uploadDisplayIcon,
 } from './yotoClient';
 
 export const YOTO_MYO_MAX_TRACKS = 100;
@@ -60,6 +61,10 @@ export interface UploadBookToYotoOptions {
    */
   targetCardId?: string | null;
   /**
+   * Whether to ask Yoto to normalize audio loudness during transcoding.
+   */
+  loudnorm?: boolean;
+  /**
    * Optional callback to hydrate a cloud_only chapter from Google Drive before uploading.
    */
   ensureRecordingBlob?: (recording: Recording) => Promise<Blob | null>;
@@ -75,14 +80,21 @@ export interface UploadBookToYotoResult {
   totalChapters: number;
 }
 
-export function buildChapterYotoFingerprint(recording: Recording): string {
-  return `${recording.id}:${recording.fileSizeBytes}:${recording.durationMs}:${recording.extension}:${recording.updatedAt}`;
+export function buildChapterYotoFingerprint(
+  recording: Recording,
+  loudnorm = false,
+): string {
+  return `${recording.id}:${recording.fileSizeBytes}:${recording.durationMs}:${recording.extension}:${recording.updatedAt}:ln=${loudnorm ? 1 : 0}`;
 }
 
-export function isChapterCachedForYoto(recording: Recording): boolean {
+export function isChapterCachedForYoto(
+  recording: Recording,
+  loudnorm = false,
+): boolean {
   return Boolean(
     recording.yotoTranscodedSha256 &&
-      recording.yotoSourceFingerprint === buildChapterYotoFingerprint(recording),
+      recording.yotoSourceFingerprint ===
+        buildChapterYotoFingerprint(recording, loudnorm),
   );
 }
 
@@ -198,8 +210,14 @@ async function acquireWakeLock(): Promise<{ release: () => Promise<void> } | nul
 export async function uploadBookToYoto(
   options: UploadBookToYotoOptions,
 ): Promise<UploadBookToYotoResult> {
-  const { project, targetCardId, ensureRecordingBlob, onProgress, signal } =
-    options;
+  const {
+    project,
+    targetCardId,
+    loudnorm = false,
+    ensureRecordingBlob,
+    onProgress,
+    signal,
+  } = options;
   const ordered = [...options.recordings].sort(
     (a, b) => a.orderIndex - b.orderIndex,
   );
@@ -228,8 +246,9 @@ export async function uploadBookToYoto(
       existingCard = await getPlaylist(targetCardId, signal);
     }
 
-    // Upload book cover art if present locally
+    // Upload book cover art + auto-converted 16x16 pixel-art display icon if present locally
     let coverImageUrl: string | undefined = existingCard?.metadata?.cover?.imageL;
+    let bookCoverIconRef: string | undefined;
     if (project.hasCover) {
       const coverBlob = await getProjectCover(project.id);
       if (coverBlob) {
@@ -237,11 +256,24 @@ export async function uploadBookToYoto(
           phase: 'uploading_cover',
           currentChapterIndex: 0,
           totalChapters: ordered.length,
-          currentChapterName: 'Cover artwork',
+          currentChapterName: 'Cover artwork & 16×16 icon',
           uploadedCount: 0,
           reusedCount: 0,
         });
         coverImageUrl = await uploadCoverImage(coverBlob, signal);
+        // Best-effort: convert the book cover into a 16x16 Yoto LED matrix icon
+        try {
+          const iconSlug =
+            project.title.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 40) ||
+            'book-cover';
+          bookCoverIconRef = await uploadDisplayIcon(
+            coverBlob,
+            iconSlug,
+            signal,
+          );
+        } catch {
+          // Fall back cleanly to default Yoto icon if icon conversion is unavailable
+        }
       }
     }
 
@@ -272,7 +304,7 @@ export async function uploadBookToYoto(
       let transcodedSha256 = rec.yotoTranscodedSha256;
       let transcodedMeta: YotoTranscodedMeta | undefined = rec.yotoTranscodedMeta;
 
-      if (isChapterCachedForYoto(rec) && transcodedSha256) {
+      if (isChapterCachedForYoto(rec, loudnorm) && transcodedSha256) {
         reusedCount += 1;
       } else {
         let blob: Blob | null | undefined = await getRecordingBlob(rec.id);
@@ -329,7 +361,7 @@ export async function uploadBookToYoto(
         });
 
         const transcoded = await pollTranscodedAudio(uploadId, {
-          loudnorm: false,
+          loudnorm,
           signal,
         });
 
@@ -354,7 +386,7 @@ export async function uploadBookToYoto(
         await putRecording({
           ...rec,
           yotoTranscodedSha256: transcodedSha256,
-          yotoSourceFingerprint: buildChapterYotoFingerprint(rec),
+          yotoSourceFingerprint: buildChapterYotoFingerprint(rec, loudnorm),
           yotoTranscodedMeta: transcodedMeta,
         });
 
@@ -367,10 +399,13 @@ export async function uploadBookToYoto(
       );
       const fileSize = transcodedMeta?.fileSize ?? rec.fileSizeBytes ?? 0;
       const format = transcodedMeta?.format || 'aac';
-      const channels = transcodedMeta?.channels ?? (rec.channels === 1 ? 'mono' : 'stereo');
+      const channels =
+        transcodedMeta?.channels ?? (rec.channels === 1 ? 'mono' : 'stereo');
       const trackUrl = `yoto:#${transcodedSha256}`;
       const icon16x16 =
-        existingIconByTrackUrl.get(trackUrl) ?? YOTO_DEFAULT_TRACK_ICON;
+        existingIconByTrackUrl.get(trackUrl) ??
+        bookCoverIconRef ??
+        YOTO_DEFAULT_TRACK_ICON;
       const key = formatChapterKey(i);
       const overlayLabel = String(i + 1);
 
