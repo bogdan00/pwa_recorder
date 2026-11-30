@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Bug, Cloud, Mic, SlidersHorizontal, X } from 'lucide-react';
-import type { AppSettings } from '../types/models';
+import type { AppSettings, OnDeviceAsrModelTier } from '../types/models';
 import {
   type AudioInputDeviceInfo,
   type CapturedMicTestAudio,
@@ -17,9 +17,16 @@ import type { YotoAuthState } from '../yoto/yotoAuth';
 import { useMicTest } from '../hooks/useMicTest';
 import type { PwaInstallState } from '../pwa/installPrompt';
 import { getLocalMastersSummary } from '../storage/db';
+import { ASR_MODEL_SPECS } from '../ai/asrModelSpecs';
 import {
+  cancelModelPreload,
   clearOnDeviceAiModelCache,
+  getModelDownloadState,
   getOnDeviceAiCacheSummary,
+  type ModelDownloadState,
+  type OnDeviceAiCacheSummary,
+  startModelPreload,
+  subscribeModelDownloadState,
 } from '../ai/whisperWorkerClient';
 import { AppearanceDefaultsSection } from './settings/AppearanceDefaultsSection';
 import { DeviceSettingsSection } from './settings/DeviceSettingsSection';
@@ -112,6 +119,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const [devices, setDevices] = useState<AudioInputDeviceInfo[]>([]);
   const [micPermGranted, setMicPermGranted] = useState(false);
   const [deviceLoading, setDeviceLoading] = useState(false);
@@ -125,7 +134,31 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     count: number;
     totalBytes: number;
   }>({ count: 0, totalBytes: 0 });
-  const [aiModelCached, setAiModelCached] = useState(false);
+  const [aiCacheSummary, setAiCacheSummary] =
+    useState<OnDeviceAiCacheSummary | null>(null);
+  const [modelDownloadState, setModelDownloadState] =
+    useState<ModelDownloadState>(() => getModelDownloadState());
+
+  const refreshAiCacheAndStorage = useCallback(() => {
+    void getOnDeviceAiCacheSummary()
+      .then(setAiCacheSummary)
+      .catch(() => setAiCacheSummary(null));
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.storage &&
+      typeof navigator.storage.estimate === 'function'
+    ) {
+      void navigator.storage
+        .estimate()
+        .then((est) => {
+          setStorageUsage({
+            usage: est.usage ?? 0,
+            quota: est.quota ?? 0,
+          });
+        })
+        .catch(() => {});
+    }
+  }, []);
 
   const refreshDevices = useCallback(async () => {
     setDeviceLoading(true);
@@ -169,39 +202,30 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
       return;
     }
 
+    setModelDownloadState(getModelDownloadState());
+    const unsubDownload = subscribeModelDownloadState((next) => {
+      setModelDownloadState(next);
+      if (next.status === 'ready') {
+        refreshAiCacheAndStorage();
+      }
+    });
+
     void refreshDevices();
     void probeAudioCapabilities().then(setCaps);
     void getLocalMastersSummary()
       .then(setLocalMastersSummary)
       .catch(() => {});
-    void getOnDeviceAiCacheSummary()
-      .then((summary) => setAiModelCached(summary.cached))
-      .catch(() => setAiModelCached(false));
-
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.storage &&
-      typeof navigator.storage.estimate === 'function'
-    ) {
-      void navigator.storage
-        .estimate()
-        .then((est) => {
-          setStorageUsage({
-            usage: est.usage ?? 0,
-            quota: est.quota ?? 0,
-          });
-        })
-        .catch(() => {});
-    }
+    refreshAiCacheAndStorage();
 
     const unsub = subscribeDeviceChanges(() => {
       void refreshDevices();
     });
     return () => {
+      unsubDownload();
       unsub();
       micTest.stop();
     };
-  }, [open, refreshDevices, micTest.stop]);
+  }, [open, refreshDevices, refreshAiCacheAndStorage, micTest.stop]);
 
   if (!open) return null;
 
@@ -391,13 +415,39 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 settings={settings}
                 onUpdateSettings={onUpdateSettings}
                 onOpenThemeSwitcher={onOpenThemeSwitcher}
+                aiCacheSummary={aiCacheSummary}
+                modelDownloadState={modelDownloadState}
+                onDownloadAiModel={(tier: OnDeviceAsrModelTier) => {
+                  const spec =
+                    ASR_MODEL_SPECS[tier] ?? ASR_MODEL_SPECS.balanced;
+                  void startModelPreload(tier, {
+                    onCompleted: () => {
+                      refreshAiCacheAndStorage();
+                      const latest = settingsRef.current;
+                      if (latest.autoChapterTitle === 'auto') {
+                        onUpdateSettings({
+                          ...latest,
+                          autoChapterTitle: 'on',
+                        });
+                      }
+                      onToast(`${spec.label} downloaded for offline use`);
+                    },
+                    onError: (msg) => {
+                      onToast(msg);
+                    },
+                  });
+                }}
+                onCancelAiModelDownload={() => {
+                  cancelModelPreload();
+                  onToast('Model download cancelled');
+                }}
               />
 
               <StorageAppSection
                 pwaInstallState={pwaInstallState}
                 storageUsage={storageUsage}
                 localMastersSummary={localMastersSummary}
-                aiModelCached={aiModelCached}
+                aiModelCached={Boolean(aiCacheSummary?.cached)}
                 onInstallApp={onInstallApp}
                 onClearSyncedCache={onClearSyncedCache}
                 onClearLocalMasters={onClearLocalMasters}
@@ -405,7 +455,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                   setLocalMastersSummary({ count: 0, totalBytes: 0 })
                 }
                 onClearAiModelCache={clearOnDeviceAiModelCache}
-                onAiModelCacheCleared={() => setAiModelCached(false)}
+                onAiModelCacheCleared={() => {
+                  refreshAiCacheAndStorage();
+                }}
                 onToast={onToast}
               />
             </>

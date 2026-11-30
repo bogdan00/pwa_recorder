@@ -15,54 +15,24 @@
  */
 
 import type { OnDeviceAsrModelTier } from '../types/models';
+import { ASR_MODEL_SPECS, type AsrModelSpec } from './asrModelSpecs';
 import type { TranscriptChunk } from './chapterTitleExtractor';
 
-export interface AsrModelSpec {
-  readonly tier: OnDeviceAsrModelTier;
-  readonly modelId: string;
-  readonly wasmDtype: { encoder_model: string; decoder_model_merged: string };
-  readonly webgpuDtype: { encoder_model: string; decoder_model_merged: string };
-  readonly approxSizeLabel: string;
-}
+export { ASR_MODEL_SPECS, type AsrModelSpec };
 
-export const ASR_MODEL_SPECS: Readonly<Record<OnDeviceAsrModelTier, AsrModelSpec>> = {
-  compact: {
-    tier: 'compact',
-    modelId: 'onnx-community/whisper-tiny',
-    wasmDtype: { encoder_model: 'q8', decoder_model_merged: 'q8' },
-    webgpuDtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' },
-    approxSizeLabel: '~38 MB',
-  },
-  balanced: {
-    tier: 'balanced',
-    modelId: 'onnx-community/whisper-base',
-    wasmDtype: { encoder_model: 'q8', decoder_model_merged: 'q8' },
-    webgpuDtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' },
-    approxSizeLabel: '~73 MB',
-  },
-  accurate: {
-    tier: 'accurate',
-    modelId: 'onnx-community/whisper-small',
-    wasmDtype: { encoder_model: 'q8', decoder_model_merged: 'q8' },
-    webgpuDtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' },
-    approxSizeLabel: '~237 MB',
-  },
-  turbo: {
-    tier: 'turbo',
-    modelId: 'onnx-community/whisper-large-v3-turbo',
-    wasmDtype: { encoder_model: 'q4', decoder_model_merged: 'q4' },
-    webgpuDtype: { encoder_model: 'q4f16', decoder_model_merged: 'q4f16' },
-    approxSizeLabel: '~530 MB',
-  },
-};
-
-export interface WhisperWorkerRequest {
-  type: 'transcribe';
-  requestId: number;
-  pcm16k: Float32Array;
-  language?: string;
-  modelTier?: OnDeviceAsrModelTier;
-}
+export type WhisperWorkerRequest =
+  | {
+      type: 'transcribe';
+      requestId: number;
+      pcm16k: Float32Array;
+      language?: string;
+      modelTier?: OnDeviceAsrModelTier;
+    }
+  | {
+      type: 'preload';
+      requestId: number;
+      modelTier?: OnDeviceAsrModelTier;
+    };
 
 export type WhisperWorkerResponse =
   | {
@@ -78,6 +48,11 @@ export type WhisperWorkerResponse =
       transcript: string;
       chunks: TranscriptChunk[];
       detectedLanguage?: string;
+    }
+  | {
+      type: 'preloaded';
+      requestId: number;
+      modelTier: OnDeviceAsrModelTier;
     }
   | {
       type: 'error';
@@ -328,72 +303,102 @@ async function detectWhisperLanguage(
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
   self.addEventListener('message', async (event: MessageEvent<WhisperWorkerRequest>) => {
     const data = event.data;
-    if (!data || data.type !== 'transcribe') return;
+    if (!data) return;
 
-  const { requestId, pcm16k, language, modelTier = 'balanced' } = data;
-  const spec = ASR_MODEL_SPECS[modelTier] ?? ASR_MODEL_SPECS.balanced;
-
-  try {
-    const bundle = await getOrCreateBundle(requestId, modelTier);
-    emitProgress(
-      requestId,
-      'transcribing',
-      undefined,
-      'Listening to opening sentence…',
-    );
-
-    const effectiveLanguage =
-      language || (await detectWhisperLanguage(bundle, pcm16k));
-
-    const options: Record<string, unknown> = {
-      task: 'transcribe',
-      return_timestamps: true,
-      max_new_tokens: 48,
-      no_repeat_ngram_size: 3,
-    };
-    if (effectiveLanguage) {
-      options.language = effectiveLanguage;
+    if (data.type === 'preload') {
+      const { requestId, modelTier = 'balanced' } = data;
+      const spec = ASR_MODEL_SPECS[modelTier] ?? ASR_MODEL_SPECS.balanced;
+      try {
+        await getOrCreateBundle(requestId, modelTier);
+        const res: WhisperWorkerResponse = {
+          type: 'preloaded',
+          requestId,
+          modelTier,
+        };
+        self.postMessage(res);
+      } catch (err) {
+        const rawMsg =
+          err instanceof Error ? err.message : 'Model download failed.';
+        const friendlyMsg =
+          /failed to fetch|networkerror|load failed|offline/i.test(rawMsg)
+            ? `Connect to the internet to download ${spec.label} (${spec.approxSizeLabel}) for offline use.`
+            : rawMsg;
+        const res: WhisperWorkerResponse = {
+          type: 'error',
+          requestId,
+          message: friendlyMsg,
+        };
+        self.postMessage(res);
+      }
+      return;
     }
 
-    const rawOutput = (await bundle.transcriber(pcm16k, options)) as
-      | WhisperRawOutput
-      | WhisperRawOutput[];
-    const primary: WhisperRawOutput = Array.isArray(rawOutput)
-      ? rawOutput[0] ?? {}
-      : rawOutput ?? {};
+    if (data.type !== 'transcribe') return;
 
-    const transcript = (primary.text ?? '').trim();
-    const chunks: TranscriptChunk[] = Array.isArray(primary.chunks)
-      ? primary.chunks
-          .map((c) => ({
-            text: (c?.text ?? '').trim(),
-            startSec: typeof c?.timestamp?.[0] === 'number' ? c.timestamp[0] : 0,
-            endSec: typeof c?.timestamp?.[1] === 'number' ? c.timestamp[1] : 0,
-          }))
-          .filter((c) => c.text.length > 0)
-      : [];
+    const { requestId, pcm16k, language, modelTier = 'balanced' } = data;
+    const spec = ASR_MODEL_SPECS[modelTier] ?? ASR_MODEL_SPECS.balanced;
 
-    const res: WhisperWorkerResponse = {
-      type: 'result',
-      requestId,
-      transcript,
-      chunks,
-      detectedLanguage: effectiveLanguage,
-    };
-    self.postMessage(res);
-  } catch (err) {
-    const rawMsg =
-      err instanceof Error ? err.message : 'On-device transcription failed.';
-    const friendlyMsg =
-      /failed to fetch|networkerror|load failed|offline/i.test(rawMsg)
-        ? `Connect once to download the on-device voice model (${spec.approxSizeLabel}) for offline auto-titling.`
-        : rawMsg;
-    const res: WhisperWorkerResponse = {
-      type: 'error',
-      requestId,
-      message: friendlyMsg,
-    };
-    self.postMessage(res);
-  }
+    try {
+      const bundle = await getOrCreateBundle(requestId, modelTier);
+      emitProgress(
+        requestId,
+        'transcribing',
+        undefined,
+        'Listening to opening sentence…',
+      );
+
+      const effectiveLanguage =
+        language || (await detectWhisperLanguage(bundle, pcm16k));
+
+      const options: Record<string, unknown> = {
+        task: 'transcribe',
+        return_timestamps: true,
+        max_new_tokens: 48,
+        no_repeat_ngram_size: 3,
+      };
+      if (effectiveLanguage) {
+        options.language = effectiveLanguage;
+      }
+
+      const rawOutput = (await bundle.transcriber(pcm16k, options)) as
+        | WhisperRawOutput
+        | WhisperRawOutput[];
+      const primary: WhisperRawOutput = Array.isArray(rawOutput)
+        ? rawOutput[0] ?? {}
+        : rawOutput ?? {};
+
+      const transcript = (primary.text ?? '').trim();
+      const chunks: TranscriptChunk[] = Array.isArray(primary.chunks)
+        ? primary.chunks
+            .map((c) => ({
+              text: (c?.text ?? '').trim(),
+              startSec: typeof c?.timestamp?.[0] === 'number' ? c.timestamp[0] : 0,
+              endSec: typeof c?.timestamp?.[1] === 'number' ? c.timestamp[1] : 0,
+            }))
+            .filter((c) => c.text.length > 0)
+        : [];
+
+      const res: WhisperWorkerResponse = {
+        type: 'result',
+        requestId,
+        transcript,
+        chunks,
+        detectedLanguage: effectiveLanguage,
+      };
+      self.postMessage(res);
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error ? err.message : 'On-device transcription failed.';
+      const friendlyMsg =
+        /failed to fetch|networkerror|load failed|offline/i.test(rawMsg)
+          ? `Connect once to download the on-device voice model (${spec.approxSizeLabel}) for offline auto-titling.`
+          : rawMsg;
+      const res: WhisperWorkerResponse = {
+        type: 'error',
+        requestId,
+        message: friendlyMsg,
+      };
+      self.postMessage(res);
+    }
   });
 }

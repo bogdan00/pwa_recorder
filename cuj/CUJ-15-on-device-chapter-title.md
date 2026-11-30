@@ -39,8 +39,10 @@ A parent finishes recording an audiobook chapter and taps **Stop**. StoryTape us
    - If the opening audio contains no detectable speech, Whisper hallucinations, or long story prose with no chapter heading, StoryTape keeps `Chapter N` intact and displays a calm muted notice (plus the heard opening phrase when speech was present) with a 1-tap **Retry** button.
    - If the user is offline before the on-device Whisper model has ever been cached, StoryTape shows a clear non-blocking message explaining that one online connection is needed to cache the ~38 MB on-device model, while leaving normal saving unaffected.
 
-6. **Studio Settings Toggle, Voice Model Tier & On-Device AI Cache Control**
+6. **Studio Settings Toggle, Voice Model Tier, Preemptive Download & On-Device AI Cache Control**
    - Open **Studio Settings → App**.
    - **Expected:** Displays the **Auto-Title Chapters (On-Device AI)** toggle with an explanatory InfoTip (100% on-device privacy, zero audio uploaded, works offline after first model cache), plus an **On-Device Voice Model** selector (`Balanced — Whisper Base ~73 MB`, `High Accuracy — Whisper Small ~237 MB`, `Ultra Multilingual — Whisper Large v3 Turbo ~530 MB`, `Compact — Whisper Tiny ~38 MB`) persisted in `localStorage`.
+   - Directly below the model selector, an inline status card shows whether the selected model is **Ready offline** (with cached size when available) or **Not downloaded yet**, with a **Download Now** button so users can preemptively cache a model on Wi-Fi before recording.
+   - Tapping **Download Now** downloads the selected model off the main thread in the Dedicated Web Worker, displays a live progress bar, percentage, and **Cancel** control (persisting across closing/reopening Settings while in flight), and transitions to **Ready offline** on completion (also enabling **Auto-Title Chapters** `'on'` if still in `'auto'` mode).
    - Under **Local Offline Storage**, when an on-device Whisper model is cached in browser Cache Storage (`transformers-cache`), displays a **Clear On-Device AI Model Cache** button with confirmation dialog so users can reclaim storage anytime.
    - All new Save dialog and Settings controls fit cleanly with zero horizontal overflow at both `390×844` and compact `360×740` mobile viewports and keep form inputs `>= 16px` to prevent iOS Safari focus zoom.

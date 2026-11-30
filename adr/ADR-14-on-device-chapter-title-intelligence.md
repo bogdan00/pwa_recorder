@@ -40,9 +40,9 @@ Implement a **post-capture, three-tier on-device intelligence pipeline** under `
    - Once the user edits the **Recording Name** field (`userEdited = true`), late AI results **never overwrite** the input value; instead they surface as a non-destructive 1-tap suggestion chip (`pendingSuggestion`).
    - Saving/encoding is never blocked by AI status.
 
-4. **User Control & Storage Hygiene**:
+4. **User Control, Preemptive Wi-Fi Download & Storage Hygiene**:
    - Controlled by `AppSettings.autoChapterTitle: 'auto' | 'on' | 'off'` (default `'auto'`, which runs zero-download built-in `LanguageModel` automatically when present and requires explicit 1-tap opt-in before downloading Whisper WASM weights) and `AppSettings.autoChapterTitleModel` (`balanced` default).
-   - Manageable in **Studio Settings → App** (toggle + InfoTip + model tier selector + **Clear On-Device AI Model Cache** action clearing `transformers-cache`).
+   - Manageable in **Studio Settings → App**: toggle + InfoTip + model tier selector + per-model offline cache status + explicit **Download Now** button (runs `{ type: 'preload', modelTier }` in the Dedicated Web Worker with live byte-weighted progress bar and cancel support so users can pre-cache larger models on Wi-Fi before recording) + **Clear On-Device AI Model Cache** action clearing `transformers-cache` and `on-device-ai-runtime`.
 
 5. **Opt-In Scoped Audio Evaluation & Path-Filtered Remote CI ([`src/ai/__eval__/chapterTitleAudio.eval.test.ts`](../src/ai/__eval__/chapterTitleAudio.eval.test.ts), [`.github/workflows/ai-audio-eval.yml`](../.github/workflows/ai-audio-eval.yml))**:
    - Excluded from default `npm test` and `deploy.yml` so unrelated PRs stay fast.

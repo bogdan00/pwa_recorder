@@ -202,41 +202,126 @@ test.describe('CUJ-15: On-Device Smart Chapter Title from Opening Audio', () => 
     ).toBeVisible();
   });
 
-  test('manages Auto-Title Chapters toggle and Clear On-Device AI Model Cache in Studio Settings -> App', async ({
+  test('preemptively downloads a selected voice model with live progress in Studio Settings -> App and supports cache cleanup', async ({
     page,
   }) => {
-    await page.goto('./');
-
-    // Seed a synthetic entry in transformers-cache to verify cache detection & cleanup
-    await page.evaluate(async () => {
-      const cache = await caches.open('transformers-cache');
-      await cache.put(
-        new Request('https://huggingface.co/onnx-community/whisper-tiny/resolve/main/config.json'),
-        new Response('{"model_type":"whisper"}', {
-          headers: { 'content-type': 'application/json' },
-        }),
-      );
+    await page.addInitScript(() => {
+      let finishDownload: (() => void) | null = null;
+      (
+        window as unknown as {
+          __STORYTAPE_CHAPTER_TITLE_TEST_HOOK__?: {
+            preloadModel?: (
+              tier: string,
+              opts: {
+                onProgress?: (ev: {
+                  phase: 'downloading' | 'loading' | 'transcribing';
+                  progress?: number;
+                  detail?: string;
+                }) => void;
+              },
+            ) => Promise<void>;
+          };
+          __FINISH_AI_PRELOAD__?: () => void;
+        }
+      ).__STORYTAPE_CHAPTER_TITLE_TEST_HOOK__ = {
+        preloadModel: (tier, opts) => {
+          opts.onProgress?.({
+            phase: 'downloading',
+            progress: 0.45,
+            detail: `Downloading ${tier} voice model…`,
+          });
+          return new Promise<void>((resolve) => {
+            finishDownload = async () => {
+              const cache = await caches.open('transformers-cache');
+              await cache.put(
+                new Request(
+                  'https://huggingface.co/onnx-community/whisper-small/resolve/main/onnx/encoder_model_quantized.onnx',
+                ),
+                new Response('mock-onnx-weights', {
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'content-length': '248512512',
+                  },
+                }),
+              );
+              resolve();
+            };
+          });
+        },
+      };
+      (
+        window as unknown as { __FINISH_AI_PRELOAD__?: () => void }
+      ).__FINISH_AI_PRELOAD__ = () => {
+        finishDownload?.();
+      };
     });
+
+    await page.goto('./');
 
     await page.locator('#open-settings-btn').click();
     await expect(page.getByTestId('settings-sheet')).toBeVisible();
     await page.getByTestId('settings-tab-app').click();
 
-    // Toggle Auto-Title Chapters and verify On-Device Voice Model tier selector
+    // Select High Accuracy (Whisper Small) and confirm Not downloaded yet + Download Now CTA
     const autoTitleRow = page.getByTestId('auto-chapter-title-row');
     await expect(autoTitleRow).toBeVisible();
     const modelSelect = page.getByTestId('auto-title-model-select');
     await expect(modelSelect).toHaveValue('balanced');
+    await expect(page.getByTestId('ai-model-description')).toContainText(
+      'Runs 100% locally in your browser',
+    );
     await modelSelect.selectOption('accurate');
     await expect(modelSelect).toHaveValue('accurate');
+    await expect(page.getByTestId('ai-model-description')).toContainText(
+      'diacritics',
+    );
 
+    await expect(page.getByTestId('ai-model-not-downloaded-label')).toContainText(
+      'Not downloaded yet',
+    );
+    await page.getByTestId('download-ai-model-btn').click();
+
+    // Live progress bar & percentage appear immediately
+    const progressBar = page.getByTestId('ai-model-download-progress');
+    await expect(progressBar).toBeVisible();
+    await expect(progressBar).toHaveAttribute('aria-valuenow', '45');
+    await expect(page.getByTestId('ai-model-status-card')).toContainText('45%');
+
+    // Close & reopen Settings while download is still running -> progress remains visible
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await expect(page.getByTestId('settings-sheet')).toBeHidden();
+    await page.locator('#open-settings-btn').click();
+    await page.getByTestId('settings-tab-app').click();
+    await expect(page.getByTestId('ai-model-download-progress')).toHaveAttribute(
+      'aria-valuenow',
+      '45',
+    );
+
+    // Finish download -> transitions to Ready offline and exposes Clear On-Device AI Model Cache
+    await page.evaluate(() => {
+      (
+        window as unknown as { __FINISH_AI_PRELOAD__?: () => void }
+      ).__FINISH_AI_PRELOAD__?.();
+    });
+    await expect(page.getByTestId('ai-model-ready-badge')).toBeVisible();
+    await expect(page.getByTestId('ai-model-status-card')).toContainText(
+      'Whisper Small',
+    );
+
+    // Switching to another uncached tier shows Not downloaded yet for that tier
+    await modelSelect.selectOption('balanced');
+    await expect(page.getByTestId('ai-model-not-downloaded-label')).toBeVisible();
+    await modelSelect.selectOption('accurate');
+    await expect(page.getByTestId('ai-model-ready-badge')).toBeVisible();
+
+    // Toggle Auto-Title Chapters OFF hides the model selector
     const toggleSwitch = autoTitleRow.getByRole('switch');
     await expect(toggleSwitch).toHaveAttribute('aria-checked', 'true');
     await toggleSwitch.click();
     await expect(toggleSwitch).toHaveAttribute('aria-checked', 'false');
     await expect(modelSelect).toBeHidden();
 
-    // Clear On-Device AI Model Cache button appears when cache has entries
+    // Clear On-Device AI Model Cache removes cached entries
     const clearAiBtn = page.getByTestId('clear-ai-model-cache-btn');
     await expect(clearAiBtn).toBeVisible();
     await clearAiBtn.click();
@@ -263,5 +348,6 @@ test.describe('CUJ-15: On-Device Smart Chapter Title from Opening Audio', () => 
     await expect(page.getByTestId('auto-title-model-select')).toHaveValue(
       'accurate',
     );
+    await expect(page.getByTestId('ai-model-not-downloaded-label')).toBeVisible();
   });
 });
