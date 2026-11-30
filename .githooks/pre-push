@@ -42,47 +42,23 @@ if [ "$SAW_REF" -eq 0 ] || [ "${#CHANGED_FILES[@]}" -eq 0 ]; then
   NEED_FULL_PRECHECK=1
 fi
 
-is_docs_only_file() {
-  case "$1" in
-    README.md|AGENTS.md|cuj/*|adr/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-if [ "$NEED_FULL_PRECHECK" -eq 0 ]; then
-  for f in "${CHANGED_FILES[@]}"; do
-    if ! is_docs_only_file "$f"; then
-      NEED_FULL_PRECHECK=1
-      break
-    fi
-  done
-fi
-
-if [ "$NEED_FULL_PRECHECK" -eq 0 ]; then
+if [ "$NEED_FULL_PRECHECK" -eq 1 ] || [ "${PRECHECK_FULL:-0}" = "1" ]; then
   echo ""
   echo "================================================================="
-  echo "  StoryTape pre-push verification (docs-only fast path)"
-  echo "  Running: repoInvariants.test.ts (CUJ/ADR registry & link check)"
+  echo "  StoryTape pre-push verification (full precheck)"
   echo "================================================================="
   echo ""
-
-  npx vitest run src/__tests__/repoInvariants.test.ts
-
-  echo ""
-  echo "Docs-only invariants passed. Skipped full build & Playwright E2E."
-  echo ""
+  npm run precheck
   exit 0
 fi
 
-echo ""
-echo "================================================================="
-echo "  StoryTape pre-push verification"
-echo "  Running: typecheck -> unit & Tier 1 formal -> Tier 2 Z3 proofs -> build -> parallel CUJ E2E -> Chrome perf gate"
-echo "================================================================="
-echo ""
-
-npm run precheck
-
-echo ""
-echo "All StoryTape checks, CUJ E2E tests, and Chrome perf budgets passed. Proceeding with push."
-echo ""
+# Streamlined journey-scoped verification via scripts/testImpactMap.mjs:
+#   - Docs-only -> repoInvariants.test.ts (~1s)
+#   - Scoped journey changes -> only affected unit, Tier 1/2 formal, AI eval, build, E2E, and perf (if audio/studio changed)
+#   - Cross-cutting core changes -> automatic escalation to full `npm run precheck`
+node scripts/runAffectedTests.mjs \
+  --label "pre-push" \
+  --with-build \
+  --e2e \
+  --perf-if-affected \
+  --files "${CHANGED_FILES[@]}"

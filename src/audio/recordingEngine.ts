@@ -556,6 +556,29 @@ export class RecordingEngine {
     }
   }
 
+  /**
+   * Non-destructively extracts up to `maxDurationSec` from the beginning of the
+   * current PCM timeline for post-capture on-device chapter title intelligence (ADR-14).
+   * Never runs during active capture and never mutates timeline state.
+   */
+  extractOpeningAudio(maxDurationSec = 40): {
+    channels: Float32Array[];
+    sampleRate: number;
+  } | null {
+    if (!this.timeline || this.timeline.getTotalFrames() === 0) {
+      return null;
+    }
+    const sampleRate = this.timeline.sampleRate;
+    const maxFrames = Math.min(
+      this.timeline.getTotalFrames(),
+      Math.max(1, Math.round(maxDurationSec * sampleRate)),
+    );
+    return {
+      channels: this.timeline.extractChannelData(0, maxFrames),
+      sampleRate,
+    };
+  }
+
   async finalizeAndEncode(
     quality: AudioQualitySettings,
     onProgress?: (ratio: number) => void,

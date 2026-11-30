@@ -27,6 +27,9 @@ export default defineConfig(({ command, isPreview }) => {
     define: {
       __APP_VERSION__: JSON.stringify(appVersion),
     },
+    worker: {
+      format: 'es',
+    },
     plugins: [
       react(),
       VitePWA({
@@ -77,6 +80,7 @@ export default defineConfig(({ command, isPreview }) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+          globIgnores: ['**/whisperTitle.worker*.js', '**/transformers*.js'],
           navigateFallbackDenylist: [/\/yoto-callback\.html$/],
           cleanupOutdatedCaches: true,
           runtimeCaching: [
@@ -98,6 +102,30 @@ export default defineConfig(({ command, isPreview }) => {
                 },
               },
             },
+            {
+              urlPattern:
+                /\/assets\/(?:ort-wasm-.*\.wasm|transformers\.web-.*\.js|whisperTitle\.worker-.*\.js)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'on-device-ai-runtime',
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+              },
+            },
+            {
+              urlPattern:
+                /^https:\/\/cdn\.jsdelivr\.net\/npm\/(?:@huggingface\/transformers|onnxruntime-web)@.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'on-device-ai-runtime',
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+              },
+            },
           ],
         },
       }),
@@ -107,7 +135,13 @@ export default defineConfig(({ command, isPreview }) => {
       globals: true,
       setupFiles: ['./src/test/setup.ts'],
       css: true,
-      exclude: ['e2e/**', 'node_modules/**', 'dist/**', '**/*.formal.test.ts'],
+      exclude: [
+        'e2e/**',
+        'node_modules/**',
+        'dist/**',
+        '**/*.formal.test.ts',
+        '**/*.eval.test.ts',
+      ],
     },
   };
 });

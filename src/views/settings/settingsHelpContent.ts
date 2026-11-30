@@ -19,6 +19,7 @@ export type SettingsHelpKey =
   | 'drive-root-folder'
   | 'keep-screen-awake'
   | 'background-recording-keepalive'
+  | 'auto-chapter-title'
   | 'local-offline-storage';
 
 export const SETTINGS_HELP: Readonly<Record<SettingsHelpKey, InfoTipContent>> =
@@ -384,6 +385,29 @@ export const SETTINGS_HELP: Readonly<Record<SettingsHelpKey, InfoTipContent>> =
         },
       ],
       tip: 'For dark rooms, Keep Screen Awake + Blackout screen inside Recording Studio gives zero glare without touching iOS audio sessions.',
+    },
+
+    'auto-chapter-title': {
+      id: 'auto-chapter-title',
+      topic: 'Auto-Title Chapters (On-Device AI)',
+      title: 'Private on-device chapter title detection',
+      summary:
+        'Listens only to the opening ~10 seconds after you tap Stop and pre-fills the chapter title in the Save dialog—100% on your device.',
+      bullets: [
+        {
+          label: 'Zero audio uploaded',
+          text: 'Your family recordings never leave your phone or computer. Processing runs locally using built-in browser AI (when supported) or an offline Whisper voice model in a background Web Worker.',
+        },
+        {
+          label: 'Multilingual & selectable accuracy',
+          text: 'Automatically detects spoken language across 99 languages. Defaults to Balanced (Whisper Base, ~73 MB); switch to High Accuracy (Small) or Ultra Multilingual (Large v3 Turbo) for sharper non-English spelling.',
+        },
+        {
+          label: 'Never blocks or overwrites you',
+          text: 'You can edit the name or tap Save immediately—if you start typing first, detected titles appear as an optional 1-tap suggestion.',
+        },
+      ],
+      tip: 'Clear cached offline voice models anytime under App → Storage & App.',
     },
 
     'local-offline-storage': {

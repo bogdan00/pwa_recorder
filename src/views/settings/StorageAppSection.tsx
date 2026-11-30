@@ -11,10 +11,13 @@ export interface StorageAppSectionProps {
   pwaInstallState?: PwaInstallState;
   storageUsage: { usage: number; quota: number } | null;
   localMastersSummary: { count: number; totalBytes: number };
+  aiModelCached?: boolean;
   onInstallApp?: () => void;
   onClearSyncedCache: () => Promise<number>;
   onClearLocalMasters?: () => Promise<{ count: number; freedBytes: number }>;
   onLocalMastersCleared: () => void;
+  onClearAiModelCache?: () => Promise<boolean>;
+  onAiModelCacheCleared?: () => void;
   onToast: (message: string) => void;
 }
 
@@ -22,10 +25,13 @@ export const StorageAppSection: React.FC<StorageAppSectionProps> = ({
   pwaInstallState,
   storageUsage,
   localMastersSummary,
+  aiModelCached = false,
   onInstallApp,
   onClearSyncedCache,
   onClearLocalMasters,
   onLocalMastersCleared,
+  onClearAiModelCache,
+  onAiModelCacheCleared,
   onToast,
 }) => {
   const confirm = useConfirm();
@@ -131,6 +137,34 @@ export const StorageAppSection: React.FC<StorageAppSectionProps> = ({
             >
               Delete Local Masters ({localMastersSummary.count} ·{' '}
               {formatBytes(localMastersSummary.totalBytes)})
+            </button>
+          )}
+
+          {onClearAiModelCache && aiModelCached && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              data-testid="clear-ai-model-cache-btn"
+              onClick={() =>
+                confirm({
+                  title: 'Clear On-Device AI Model Cache?',
+                  description:
+                    'Remove cached offline Whisper voice models and runtime files from this device? Your recordings are unaffected, and you can re-download anytime.',
+                  confirmLabel: 'Clear AI Cache',
+                  tone: 'warning',
+                  onConfirm: async () => {
+                    const cleared = await onClearAiModelCache();
+                    onAiModelCacheCleared?.();
+                    onToast(
+                      cleared
+                        ? 'Cleared cached on-device AI voice model'
+                        : 'No cached on-device AI model found',
+                    );
+                  },
+                })
+              }
+            >
+              Clear On-Device AI Model Cache
             </button>
           )}
         </div>

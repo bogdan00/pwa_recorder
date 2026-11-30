@@ -125,8 +125,12 @@ Enforce clear separation of concerns across layers—avoid putting audio DSP, In
 Before pushing any change to `main`, **all checks must pass**:
 
 ```bash
-npm run precheck   # typecheck -> vitest unit & Tier 1 formal -> Tier 2 Z3 proofs -> production build -> parallel Playwright CUJ E2E -> headless Chrome recording perf gate
+npm run test:affected      # journey-scoped unit + formal + fast AI eval for changed files (exits early if none)
+npm run test:affected:e2e  # journey-scoped build + affected CUJ E2E + perf (if audio/studio changed)
+npm run precheck           # full typecheck -> vitest unit & Tier 1 formal -> Tier 2 Z3 proofs -> production build -> parallel Playwright CUJ E2E -> headless Chrome recording perf gate
 ```
 
-- **Local Git hook**: [`.githooks/pre-push`](./.githooks/pre-push) automatically runs `npm run precheck` on every `git push` (configured via `prepare` → `git config core.hooksPath .githooks`), using a fast `repoInvariants.test.ts`-only path for docs-only pushes (`README.md`, `AGENTS.md`, `cuj/**`, `adr/**`). Never bypass the hook with `--no-verify`.
+- **Local Git hooks** (configured via `prepare` → `git config core.hooksPath .githooks`, powered by [`scripts/testImpactMap.mjs`](./scripts/testImpactMap.mjs) & [`scripts/runAffectedTests.mjs`](./scripts/runAffectedTests.mjs)):
+  - [`.githooks/post-commit`](./.githooks/post-commit): inspects changed files in `HEAD`, exits early if no key journey files changed, and otherwise runs only the affected journeys' targeted unit, formal, and fast AI eval checks (`STORYTAPE_POST_COMMIT_WASM=1` opts into heavy WASM audio evals; `STORYTAPE_SKIP_POST_COMMIT=1` skips).
+  - [`.githooks/pre-push`](./.githooks/pre-push): runs journey-scoped verification (docs-only → `repoInvariants.test.ts`; scoped journey edits → affected unit, formal, build, E2E, and perf if studio/audio changed; cross-cutting core edits or `PRECHECK_FULL=1` → full `npm run precheck`). Never bypass the hook with `--no-verify`.
 - **GitHub Actions CI**: [`.github/workflows/deploy.yml`](./.github/workflows/deploy.yml) runs `typecheck`, Vitest (unit + Tier 1 formal), Tier 2 Z3 formal proofs (`npm run test:formal`), production build, parallel Playwright CUJ E2E tests, and the headless Chrome recording performance & audio-integrity gate (`npm run test:perf`) before deploying to GitHub Pages (skipping docs-only commits via `paths-ignore`).

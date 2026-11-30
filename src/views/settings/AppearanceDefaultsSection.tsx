@@ -99,6 +99,55 @@ export const AppearanceDefaultsSection: React.FC<
       />
 
       <ToggleRow
+        testId="auto-chapter-title-row"
+        title="Auto-Title Chapters (On-Device AI)"
+        description="Reads the opening sentence on-device when you stop recording to pre-fill chapter titles. Prompts once before caching the offline voice model."
+        checked={settings.autoChapterTitle !== 'off'}
+        help={SETTINGS_HELP['auto-chapter-title']}
+        onToggle={() =>
+          onUpdateSettings({
+            ...settings,
+            autoChapterTitle:
+              settings.autoChapterTitle === 'off' ? 'on' : 'off',
+          })
+        }
+      />
+
+      {settings.autoChapterTitle !== 'off' && (
+        <div className="field">
+          <label htmlFor="auto-title-model-select" className="field-label">
+            On-Device Voice Model
+          </label>
+          <select
+            id="auto-title-model-select"
+            data-testid="auto-title-model-select"
+            className="select"
+            value={settings.autoChapterTitleModel}
+            onChange={(e) =>
+              onUpdateSettings({
+                ...settings,
+                autoChapterTitleModel: e.target
+                  .value as AppSettings['autoChapterTitleModel'],
+              })
+            }
+          >
+            <option value="balanced">
+              Balanced — Whisper Base (~73 MB · Recommended)
+            </option>
+            <option value="accurate">
+              High Accuracy — Whisper Small (~237 MB · Better non-English)
+            </option>
+            <option value="turbo">
+              Ultra Multilingual — Whisper Large v3 Turbo (~530 MB · WebGPU)
+            </option>
+            <option value="compact">
+              Compact — Whisper Tiny (~38 MB · Fastest English)
+            </option>
+          </select>
+        </div>
+      )}
+
+      <ToggleRow
         testId="background-keepalive-row"
         title="iOS Lock-Screen Audio Keepalive"
         description="Experimental: plays an inaudible audio loop while recording so iOS Safari may stay awake when locked. Keep OFF for smoothest recording."

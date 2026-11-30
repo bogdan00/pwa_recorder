@@ -34,6 +34,11 @@ import { useConfirm } from '../components/ConfirmDialogContext';
 import { RecordingQualitySheet } from '../components/RecordingQualitySheet';
 import { SaveRecordingSheet } from '../components/SaveRecordingSheet';
 import { WaveformCanvas } from '../components/WaveformCanvas';
+import {
+  detectChapterTitleFromPcm,
+  isZeroDownloadBuiltInAudioAiReady,
+} from '../ai/chapterTitleIntelligence';
+import { getOnDeviceAiCacheSummary } from '../ai/whisperWorkerClient';
 import './RecordingStudioView.css';
 
 export interface SavedStudioRecording {
@@ -63,6 +68,7 @@ interface RecordingStudioViewProps {
   settings: AppSettings;
   resumeDraftId?: string | null;
   onOpenSettings: () => void;
+  onEnableAutoChapterTitle?: () => void;
   onExit: () => void;
   onToast: (message: string) => void;
   onRecordingSaved: (result: SavedStudioRecording) => Promise<void>;
@@ -75,6 +81,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
   settings,
   resumeDraftId,
   onOpenSettings,
+  onEnableAutoChapterTitle,
   onExit,
   onToast,
   onRecordingSaved,
@@ -839,6 +846,36 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
         isSaving={isSaving}
         encodeProgress={encodeProgress}
         errorMessage={saveError}
+        autoChapterTitleMode={settings.autoChapterTitle}
+        onEnableAutoChapterTitle={onEnableAutoChapterTitle}
+        isZeroDownloadAiReady={() =>
+          isZeroDownloadBuiltInAudioAiReady(project.language)
+        }
+        isOnDeviceModelCached={async () =>
+          (await getOnDeviceAiCacheSummary()).cached
+        }
+        onDetectChapterTitle={async ({ signal, onProgress }) => {
+          const opening = engineRef.current?.extractOpeningAudio(40);
+          if (!opening) {
+            return {
+              status: 'no_speech',
+              title: null,
+              transcript: '',
+              engine: 'whisper-on-device',
+            };
+          }
+          return detectChapterTitleFromPcm(
+            {
+              channels: opening.channels,
+              sampleRate: opening.sampleRate,
+              bookTitle: project.title,
+              bookLanguage: project.language,
+              nextChapterNumber: existingRecordingCount + 1,
+              modelTier: settings.autoChapterTitleModel,
+            },
+            { signal, onProgress },
+          );
+        }}
         onToggleKeepLocalMaster={setSaveKeepMaster}
         onTogglePreview={() => {
           if (snap.phase === 'playing') {

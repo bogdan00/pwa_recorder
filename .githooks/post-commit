@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Opt-out escape hatch (e.g. during large interactive rebases)
+if [ "${STORYTAPE_SKIP_POST_COMMIT:-0}" = "1" ]; then
+  exit 0
+fi
+
+# Skip during rebase/cherry-pick/merge replay to keep history rewrites snappy
+GIT_DIR_PATH="$(git rev-parse --git-dir)"
+if [ -d "$GIT_DIR_PATH/rebase-merge" ] || [ -d "$GIT_DIR_PATH/rebase-apply" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+EXTRA_ARGS=()
+if [ "${STORYTAPE_POST_COMMIT_WASM:-0}" = "1" ]; then
+  EXTRA_ARGS+=("--wasm-eval")
+fi
+
+# Inspect changed files in HEAD; exit early in <50ms if no key journey files changed,
+# otherwise run ONLY the affected journeys' targeted unit, formal, and fast AI eval tests.
+node scripts/runAffectedTests.mjs --commit HEAD --label "post-commit" "${EXTRA_ARGS[@]}"

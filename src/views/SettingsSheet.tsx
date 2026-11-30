@@ -17,6 +17,10 @@ import type { YotoAuthState } from '../yoto/yotoAuth';
 import { useMicTest } from '../hooks/useMicTest';
 import type { PwaInstallState } from '../pwa/installPrompt';
 import { getLocalMastersSummary } from '../storage/db';
+import {
+  clearOnDeviceAiModelCache,
+  getOnDeviceAiCacheSummary,
+} from '../ai/whisperWorkerClient';
 import { AppearanceDefaultsSection } from './settings/AppearanceDefaultsSection';
 import { DeviceSettingsSection } from './settings/DeviceSettingsSection';
 import { DiagnosticsSettingsSection } from './settings/DiagnosticsSettingsSection';
@@ -121,6 +125,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     count: number;
     totalBytes: number;
   }>({ count: 0, totalBytes: 0 });
+  const [aiModelCached, setAiModelCached] = useState(false);
 
   const refreshDevices = useCallback(async () => {
     setDeviceLoading(true);
@@ -169,6 +174,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     void getLocalMastersSummary()
       .then(setLocalMastersSummary)
       .catch(() => {});
+    void getOnDeviceAiCacheSummary()
+      .then((summary) => setAiModelCached(summary.cached))
+      .catch(() => setAiModelCached(false));
 
     if (
       typeof navigator !== 'undefined' &&
@@ -389,12 +397,15 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 pwaInstallState={pwaInstallState}
                 storageUsage={storageUsage}
                 localMastersSummary={localMastersSummary}
+                aiModelCached={aiModelCached}
                 onInstallApp={onInstallApp}
                 onClearSyncedCache={onClearSyncedCache}
                 onClearLocalMasters={onClearLocalMasters}
                 onLocalMastersCleared={() =>
                   setLocalMastersSummary({ count: 0, totalBytes: 0 })
                 }
+                onClearAiModelCache={clearOnDeviceAiModelCache}
+                onAiModelCacheCleared={() => setAiModelCached(false)}
                 onToast={onToast}
               />
             </>

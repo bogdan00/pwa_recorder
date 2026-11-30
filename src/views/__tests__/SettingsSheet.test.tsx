@@ -221,4 +221,25 @@ describe('SettingsSheet reorganization', () => {
     ).toHaveTextContent(/speakerphone calls/i);
     expect(echoSwitch).toHaveAttribute('aria-checked', 'false');
   });
+
+  it('exposes Auto-Title Chapters (On-Device AI) toggle and InfoTip on the App tab', async () => {
+    const user = userEvent.setup();
+    const onUpdateSettings = vi.fn();
+    renderSettingsSheet({ initialTab: 'app', onUpdateSettings });
+
+    const row = screen.getByTestId('auto-chapter-title-row');
+    expect(row).toBeInTheDocument();
+    const toggle = row.querySelector('[role="switch"]') as HTMLElement;
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+
+    await user.click(screen.getByTestId('help-btn-auto-chapter-title'));
+    expect(
+      screen.getByTestId('help-panel-auto-chapter-title'),
+    ).toHaveTextContent(/Zero audio uploaded/i);
+
+    await user.click(toggle);
+    expect(onUpdateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ autoChapterTitle: 'off' }),
+    );
+  });
 });

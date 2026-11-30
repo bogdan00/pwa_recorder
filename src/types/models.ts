@@ -93,6 +93,9 @@ export interface DriveAccessProposal {
   createTime?: string;
 }
 
+export type AutoChapterTitleMode = 'auto' | 'on' | 'off';
+export type OnDeviceAsrModelTier = 'compact' | 'balanced' | 'accurate' | 'turbo';
+
 export interface AppSettings {
   googleClientId: string;
   googleApiKey?: string;
@@ -108,6 +111,8 @@ export interface AppSettings {
   keepScreenAwake: boolean;
   backgroundRecordingKeepalive: boolean;
   keepLocalMaster: boolean;
+  autoChapterTitle: AutoChapterTitleMode;
+  autoChapterTitleModel: OnDeviceAsrModelTier;
   audioQuality: AudioQualitySettings;
   audioDevice: AudioDeviceSettings;
 }

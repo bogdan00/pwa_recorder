@@ -12,6 +12,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:formal": "vitest run --config vitest.formal.config.ts",
+    "test:ai-eval": "node scripts/runAiEval.mjs --wasm",
+    "test:ai-eval:fast": "node scripts/runAiEval.mjs",
+    "test:affected": "node scripts/runAffectedTests.mjs",
+    "test:affected:e2e": "node scripts/runAffectedTests.mjs --with-build --e2e --perf-if-affected",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:perf": "node scripts/perfCheck.mjs",
@@ -19,6 +23,7 @@
     "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "idb": "^8.0.3",
     "lucide-react": "^0.511.0",
     "mp4-muxer": "^5.1.4",

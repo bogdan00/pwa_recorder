@@ -59,12 +59,37 @@ export function getDefaultSettings(): AppSettings {
     keepScreenAwake: true,
     backgroundRecordingKeepalive: false,
     keepLocalMaster: false,
+    autoChapterTitle: 'auto',
+    autoChapterTitleModel: 'balanced',
     audioQuality: { ...DEFAULT_AUDIO_QUALITY },
     audioDevice: {
       deviceId: 'default',
       deviceLabel: 'System Default Microphone',
     },
   };
+}
+
+function normalizeAutoChapterTitle(
+  value: unknown,
+): AppSettings['autoChapterTitle'] {
+  if (value === 'on' || value === 'off' || value === 'auto') return value;
+  if (value === true) return 'on';
+  if (value === false) return 'off';
+  return 'auto';
+}
+
+function normalizeAutoChapterTitleModel(
+  value: unknown,
+): AppSettings['autoChapterTitleModel'] {
+  if (
+    value === 'compact' ||
+    value === 'balanced' ||
+    value === 'accurate' ||
+    value === 'turbo'
+  ) {
+    return value;
+  }
+  return 'balanced';
 }
 
 export function loadSettings(): AppSettings {
@@ -79,6 +104,10 @@ export function loadSettings(): AppSettings {
       theme: normalizeThemePreference(parsed.theme),
       backgroundRecordingKeepalive: Boolean(parsed.backgroundRecordingKeepalive),
       keepLocalMaster: Boolean(parsed.keepLocalMaster),
+      autoChapterTitle: normalizeAutoChapterTitle(parsed.autoChapterTitle),
+      autoChapterTitleModel: normalizeAutoChapterTitleModel(
+        parsed.autoChapterTitleModel,
+      ),
       sharedLibraryBannerDismissed: Boolean(parsed.sharedLibraryBannerDismissed),
       googleClientId:
         parsed.googleClientId?.trim() || defaults.googleClientId,

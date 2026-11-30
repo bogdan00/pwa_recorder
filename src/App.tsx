@@ -915,6 +915,12 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
           settings={settings}
           resumeDraftId={route.draftId}
           onOpenSettings={() => openSettings('recording')}
+          onEnableAutoChapterTitle={() =>
+            handleUpdateSettings({
+              ...settingsRef.current,
+              autoChapterTitle: 'on',
+            })
+          }
           onExit={() => {
             void reloadData();
             goBackOrReplace({ view: 'book', projectId: activeBook.id });
