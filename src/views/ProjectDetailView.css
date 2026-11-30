@@ -202,6 +202,12 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.project-cta-row--dual .btn {
+  padding-inline: 12px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
 /* Chapters section */
 .chapters-section {
   display: flex;
@@ -211,15 +217,17 @@
 
 .chapters-section__header {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: 10px;
 }
 
 .chapters-section__heading {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -233,22 +241,41 @@
 .chapters-section__summary {
   font-size: 12.5px;
   color: var(--ink-muted);
+  white-space: nowrap;
 }
 
 .chapters-section__actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+  justify-content: flex-start;
+  gap: 8px;
 }
 
 .chapters-section__action-btn {
   flex-shrink: 0;
   white-space: nowrap;
-  padding: 5px 10px;
-  gap: 5px;
+  padding: 5px 12px;
+  gap: 6px;
   font-size: 12.5px;
+}
+
+@media (min-width: 560px) {
+  .chapters-section__header {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .chapters-section__heading {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .chapters-section__actions {
+    justify-content: flex-end;
+  }
 }
 
 .chapters-list {
