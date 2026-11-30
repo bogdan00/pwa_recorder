@@ -12,7 +12,7 @@ A parent or family member wants to upload a recorded StoryTape audiobook (chapte
 - `VITE_YOTO_CLIENT_ID` is configured (default public client ID baked into build).
 
 ## Happy Path
-1. **Open Yoto Upload Sheet:** From a book's detail view, tap the **Yoto** button in the Chapters header.
+1. **Open Yoto Upload Sheet:** From a book's detail view, tap the **Yoto** button in the book actions bar.
 2. **Connect Yoto Account (first time):**
    - If not signed in to Yoto, the sheet explains how MYO upload works and presents a **Connect Yoto Account** button.
    - Tapping **Connect Yoto Account** starts OAuth 2.0 PKCE login and redirects back via `yoto-callback.html` right to the same book with the Yoto sheet open and a connected status badge.

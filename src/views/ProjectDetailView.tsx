@@ -163,17 +163,6 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onShareBook}
-              id="share-book-btn"
-              aria-label="Share book"
-            >
-              <Share2 size={14} />
-              Share
-            </button>
-
             {!isReadOnly && (
               <button
                 type="button"
@@ -390,75 +379,82 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
           )}
         </div>
 
+        {/* Unified secondary book actions: Share, Yoto, Import, Rescan */}
+        <div
+          className="project-secondary-actions"
+          role="group"
+          aria-label="Book actions"
+        >
+          <button
+            type="button"
+            className="project-action-tile"
+            onClick={onShareBook}
+            id="share-book-btn"
+            aria-label="Share book"
+          >
+            <Share2 size={16} />
+            <span>Share</span>
+          </button>
+
+          {recordings.length > 0 && onSendToYoto && (
+            <button
+              type="button"
+              className={`project-action-tile ${project.yotoCardId ? 'project-action-tile--linked' : ''}`}
+              onClick={onSendToYoto}
+              id="send-to-yoto-btn"
+              aria-label={
+                project.yotoCardId
+                  ? 'Update book on Yoto MYO'
+                  : 'Send book to Yoto MYO'
+              }
+            >
+              <Radio size={16} />
+              <span>{project.yotoCardId ? 'Update Yoto' : 'Yoto'}</span>
+            </button>
+          )}
+
+          {!isReadOnly && onImportAudio && (
+            <button
+              type="button"
+              className="project-action-tile"
+              onClick={onImportAudio}
+              id="import-audio-btn"
+              aria-label="Import audio files"
+            >
+              <Upload size={16} />
+              <span>Import</span>
+            </button>
+          )}
+
+          {!isReadOnly && canSyncDrive && onRescanDrive && (
+            <button
+              type="button"
+              className="project-action-tile"
+              onClick={onRescanDrive}
+              disabled={isSyncing}
+              id="rescan-drive-btn"
+              aria-label="Rescan Google Drive folder for audio files"
+              title="Rescan this book's Google Drive folder for newly added audio files"
+            >
+              {isSyncing ? (
+                <Loader2 size={16} className="spin" />
+              ) : (
+                <FolderSync size={16} />
+              )}
+              <span>Rescan</span>
+            </button>
+          )}
+        </div>
+
         {/* Chapters list */}
         <section className="chapters-section" aria-label="Recorded chapters">
           <div className="chapters-section__header">
-            <div className="chapters-section__heading">
-              <h2 className="chapters-section__title">Chapters</h2>
-              <span className="chapters-section__summary">
-                {recordings.length}{' '}
-                {recordings.length === 1 ? 'recording' : 'recordings'}
-                {totalMs > 0 ? ` · ${formatHumanDuration(totalMs)}` : ''}
-              </span>
-            </div>
-
-            {((recordings.length > 0 && onSendToYoto) ||
-              (!isReadOnly &&
-                (onImportAudio || (canSyncDrive && onRescanDrive)))) && (
-              <div className="chapters-section__actions">
-                {recordings.length > 0 && onSendToYoto && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm chapters-section__action-btn"
-                    onClick={onSendToYoto}
-                    id="send-to-yoto-btn"
-                    aria-label={
-                      project.yotoCardId
-                        ? 'Update book on Yoto MYO'
-                        : 'Send book to Yoto MYO'
-                    }
-                  >
-                    <Radio size={14} />
-                    {project.yotoCardId ? 'Update Yoto' : 'Yoto'}
-                  </button>
-                )}
-
-                {!isReadOnly && canSyncDrive && onRescanDrive && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm chapters-section__action-btn"
-                    onClick={onRescanDrive}
-                    disabled={isSyncing}
-                    id="rescan-drive-btn"
-                    aria-label="Rescan Google Drive folder for audio files"
-                    title="Rescan this book's Google Drive folder for newly added audio files"
-                  >
-                    {isSyncing ? (
-                      <Loader2 size={14} className="spin" />
-                    ) : (
-                      <FolderSync size={14} />
-                    )}
-                    Rescan
-                  </button>
-                )}
-
-                {!isReadOnly && onImportAudio && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm chapters-section__action-btn"
-                    onClick={onImportAudio}
-                    id="import-audio-btn"
-                    aria-label="Import audio files"
-                  >
-                    <Upload size={14} />
-                    {(canSyncDrive && onRescanDrive) ||
-                    (recordings.length > 0 && onSendToYoto)
-                      ? 'Import'
-                      : 'Import Audio'}
-                  </button>
-                )}
-              </div>
-            )}
+            <h2 className="chapters-section__title">Chapters</h2>
+            <span className="chapters-section__summary">
+              {recordings.length}{' '}
+              {recordings.length === 1 ? 'recording' : 'recordings'}
+              {totalMs > 0 ? ` · ${formatHumanDuration(totalMs)}` : ''}
+            </span>
           </div>
 
           {recordings.length === 0 ? (

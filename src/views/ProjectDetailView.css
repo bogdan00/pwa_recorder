@@ -208,6 +208,66 @@
   white-space: nowrap;
 }
 
+/* Unified secondary book actions bar (Share, Yoto, Import, Rescan) */
+.project-secondary-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.project-action-tile {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 54px;
+  padding: 8px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.15;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    transform 100ms var(--ease-out);
+}
+
+.project-action-tile:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.project-action-tile:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.project-action-tile:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.project-action-tile svg {
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.project-action-tile--linked {
+  border-color: var(--accent-sage-border);
+  background: var(--accent-sage-soft);
+}
+
+.project-action-tile--linked svg {
+  color: var(--accent-sage);
+}
+
 /* Chapters section */
 .chapters-section {
   display: flex;
@@ -217,18 +277,9 @@
 
 .chapters-section__header {
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
-}
-
-.chapters-section__heading {
-  display: flex;
-  flex-direction: row;
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  min-width: 0;
 }
 
 .chapters-section__title {
@@ -242,40 +293,6 @@
   font-size: 12.5px;
   color: var(--ink-muted);
   white-space: nowrap;
-}
-
-.chapters-section__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-}
-
-.chapters-section__action-btn {
-  flex-shrink: 0;
-  white-space: nowrap;
-  padding: 5px 12px;
-  gap: 6px;
-  font-size: 12.5px;
-}
-
-@media (min-width: 560px) {
-  .chapters-section__header {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .chapters-section__heading {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-  }
-
-  .chapters-section__actions {
-    justify-content: flex-end;
-  }
 }
 
 .chapters-list {
