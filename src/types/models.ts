@@ -142,10 +142,19 @@ export interface BookProject {
   accessRole?: ShareAccessRole;
   importedFrom?: ImportedBookSource;
   deletedRecordingIds?: string[];
+  yotoCardId?: string;
+  yotoLastSyncedAt?: number;
   syncStatus: SyncStatus;
   syncError?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface YotoTranscodedMeta {
+  duration: number;
+  fileSize: number;
+  format: string;
+  channels?: 'mono' | 'stereo';
 }
 
 export interface Recording {
@@ -172,6 +181,10 @@ export interface Recording {
   localMasterSampleRate?: number;
   localMasterBitDepth?: WavBitDepthOption;
   localMasterChannels?: ChannelCountOption;
+  // Yoto MYO cached transcoding state (enables incremental updates without re-uploading)
+  yotoTranscodedSha256?: string;
+  yotoSourceFingerprint?: string;
+  yotoTranscodedMeta?: YotoTranscodedMeta;
   driveFileId?: string;
   driveFileName?: string;
   syncStatus: SyncStatus;
@@ -223,6 +236,8 @@ export interface DriveProjectMetadataFile {
   coverUpdatedAt?: number;
   importedFrom?: ImportedBookSource;
   deletedRecordingIds?: string[];
+  yotoCardId?: string;
+  yotoLastSyncedAt?: number;
   createdAt: number;
   updatedAt: number;
   recordings: Array<

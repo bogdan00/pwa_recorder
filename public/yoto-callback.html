@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Returning to StoryTape…</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 24px;
+        min-height: 100%;
+        background: #000000;
+        color: #f3ede2;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+      }
+      p {
+        font-size: 14px;
+        opacity: 0.8;
+      }
+    </style>
+  </head>
+  <body>
+    <p>Returning to StoryTape…</p>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var code = params.get('code');
+        var state = params.get('state');
+        var error = params.get('error');
+        var errorDescription = params.get('error_description');
+
+        if (window.opener && !window.opener.closed) {
+          try {
+            window.opener.postMessage(
+              {
+                type: 'storytape:yoto-oauth',
+                code: code,
+                state: state,
+                error: error,
+                errorDescription: errorDescription,
+              },
+              window.location.origin,
+            );
+            window.close();
+            return;
+          } catch (_err) {
+            // Fall through to same-window redirect
+          }
+        }
+
+        var base = window.location.pathname.replace(/yoto-callback\.html$/, '');
+        var next = new URLSearchParams();
+        if (code) next.set('yoto_code', code);
+        if (state) next.set('yoto_state', state);
+        if (error) next.set('yoto_error', error);
+        if (errorDescription) next.set('yoto_error_description', errorDescription);
+        var qs = next.toString();
+        window.location.replace(base + (qs ? '?' + qs : ''));
+      })();
+    </script>
+  </body>
+</html>

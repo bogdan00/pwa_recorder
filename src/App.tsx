@@ -60,6 +60,8 @@ import { JoinShareModal } from './components/JoinShareModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { ShareSheet } from './components/ShareSheet';
 import { ThemeSwitcherSheet } from './components/ThemeSwitcherSheet';
+import { YotoUploadSheet } from './components/YotoUploadSheet';
+import { type YotoAuthState, yotoAuth } from './yoto/yotoAuth';
 import {
   canAutoSyncDrive,
   useDriveSync,
@@ -170,6 +172,45 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     importAudioBook !== null &&
     importAudioBook.accessRole !== 'reader' &&
     !importAudioBook.importedFrom;
+  const yotoUploadOverlay =
+    overlays.find(
+      (o): o is { kind: 'yoto-upload'; projectId: string } =>
+        o.kind === 'yoto-upload',
+    ) ?? null;
+  const yotoUploadBook = yotoUploadOverlay
+    ? (projects.find((p) => p.id === yotoUploadOverlay.projectId) ?? null)
+    : null;
+  const yotoUploadOpen = yotoUploadBook !== null;
+  const [yotoAuthState, setYotoAuthState] = useState<YotoAuthState>(() =>
+    yotoAuth.getState(),
+  );
+
+  useEffect(() => {
+    const unsub = yotoAuth.subscribe(setYotoAuthState);
+    let cancelled = false;
+    void yotoAuth.completeRedirectIfPresent().then((res) => {
+      if (cancelled || !res.handled) return;
+      if (res.ok) {
+        showToast('Connected to Yoto', 'success');
+        if (res.returnProjectId) {
+          replace({ view: 'book', projectId: res.returnProjectId }, [
+            { kind: 'yoto-upload', projectId: res.returnProjectId },
+          ]);
+        }
+      } else if (res.error) {
+        showToast(res.error, 'error');
+        if (res.returnProjectId) {
+          replace({ view: 'book', projectId: res.returnProjectId }, [
+            { kind: 'yoto-upload', projectId: res.returnProjectId },
+          ]);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [replace, showToast]);
   const shareOverlay =
     overlays.find(
       (
@@ -859,6 +900,9 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
           onImportAudio={() =>
             openOverlay({ kind: 'import-audio', projectId: activeBook.id })
           }
+          onSendToYoto={() =>
+            openOverlay({ kind: 'yoto-upload', projectId: activeBook.id })
+          }
           onRescanDrive={() =>
             drive.handleRescanOrReconnectBookDrive(activeBook.id, () =>
               player.refreshChaptersForProject(activeBook.id),
@@ -1049,6 +1093,29 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         }
       />
 
+      {/* Yoto Make Your Own Playlist Upload Sheet */}
+      <YotoUploadSheet
+        open={yotoUploadOpen}
+        project={yotoUploadBook}
+        recordings={
+          yotoUploadBook
+            ? (recordingsByProject.get(yotoUploadBook.id) ?? [])
+            : []
+        }
+        yotoAuthState={yotoAuthState}
+        ensureRecordingBlob={resolveRecordingBlob}
+        onClose={() => closeOverlay('yoto-upload')}
+        onUploadComplete={async (res) => {
+          await reloadData();
+          showToast(
+            res.updatedExisting
+              ? `Updated Yoto playlist (${res.cardId})`
+              : `Uploaded to Yoto MYO (${res.cardId})`,
+            'success',
+          );
+        }}
+      />
+
       {/* Multi-User Family Sharing & Invite Sheet */}
       <ShareSheet
         open={shareTarget !== null}
@@ -1134,6 +1201,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         onTabChange={(tab) => updateOverlayInPlace({ kind: 'settings', tab })}
         settings={settings}
         authState={drive.authState}
+        yotoAuthState={yotoAuthState}
         pwaInstallState={pwaInstallState}
         isSyncing={drive.isSyncing}
         syncStatusMessage={drive.syncStatusMessage}
@@ -1155,6 +1223,11 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         onSignOutDrive={() => {
           googleAuth.signOut();
           showToast('Signed out of Google Drive');
+        }}
+        onConnectYoto={() => void yotoAuth.startSignIn()}
+        onSignOutYoto={() => {
+          yotoAuth.signOut();
+          showToast('Disconnected Yoto account');
         }}
         onSyncAll={drive.handleSyncOrReconnectAll}
         onOpenShareLibrary={() =>

@@ -237,9 +237,10 @@
 
 .chapters-section__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  flex-shrink: 0;
 }
 
 .chapters-section__action-btn {

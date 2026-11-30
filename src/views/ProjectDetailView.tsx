@@ -9,6 +9,7 @@ import {
   Loader2,
   Mic,
   Pencil,
+  Radio,
   RefreshCw,
   Share2,
   Trash2,
@@ -41,6 +42,7 @@ interface ProjectDetailViewProps {
   onShareBook: () => void;
   onStartRecording: () => void;
   onImportAudio?: () => void;
+  onSendToYoto?: () => void;
   onRescanDrive?: () => void;
   onSyncProject: () => void;
   onReconnectAndPlayChapter?: (recordingId: string) => void;
@@ -68,6 +70,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
   onShareBook,
   onStartRecording,
   onImportAudio,
+  onSendToYoto,
   onRescanDrive,
   onSyncProject,
   onReconnectAndPlayChapter,
@@ -210,7 +213,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
               </div>
             )}
 
-            {(isImported || project.isShared) && (
+            {(isImported || project.isShared || project.yotoCardId) && (
               <div className="project-hero__tags">
                 {isImported ? (
                   <span
@@ -226,13 +229,22 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                       ? 'Imported · Source Unavailable'
                       : 'Imported Copy'}
                   </span>
-                ) : (
+                ) : project.isShared ? (
                   <span
                     className={`badge ${isDriveReadOnly ? 'badge-amber' : 'badge-sage'}`}
                     data-testid="book-shared-role-badge"
                   >
                     <Users size={11} />
                     {isDriveReadOnly ? 'Shared · Listener' : 'Shared · Co-Narrator'}
+                  </span>
+                ) : null}
+                {project.yotoCardId && (
+                  <span
+                    className="badge badge-sage"
+                    data-testid="book-yoto-linked-badge"
+                  >
+                    <Radio size={11} />
+                    Yoto · {project.yotoCardId}
                   </span>
                 )}
               </div>
@@ -390,9 +402,28 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
               </span>
             </div>
 
-            {!isReadOnly && (onImportAudio || (canSyncDrive && onRescanDrive)) && (
+            {((recordings.length > 0 && onSendToYoto) ||
+              (!isReadOnly &&
+                (onImportAudio || (canSyncDrive && onRescanDrive)))) && (
               <div className="chapters-section__actions">
-                {canSyncDrive && onRescanDrive && (
+                {recordings.length > 0 && onSendToYoto && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm chapters-section__action-btn"
+                    onClick={onSendToYoto}
+                    id="send-to-yoto-btn"
+                    aria-label={
+                      project.yotoCardId
+                        ? 'Update book on Yoto MYO'
+                        : 'Send book to Yoto MYO'
+                    }
+                  >
+                    <Radio size={14} />
+                    {project.yotoCardId ? 'Update Yoto' : 'Yoto'}
+                  </button>
+                )}
+
+                {!isReadOnly && canSyncDrive && onRescanDrive && (
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm chapters-section__action-btn"
@@ -411,7 +442,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                   </button>
                 )}
 
-                {onImportAudio && (
+                {!isReadOnly && onImportAudio && (
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm chapters-section__action-btn"
@@ -420,7 +451,10 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                     aria-label="Import audio files"
                   >
                     <Upload size={14} />
-                    {canSyncDrive && onRescanDrive ? 'Import' : 'Import Audio'}
+                    {(canSyncDrive && onRescanDrive) ||
+                    (recordings.length > 0 && onSendToYoto)
+                      ? 'Import'
+                      : 'Import Audio'}
                   </button>
                 )}
               </div>

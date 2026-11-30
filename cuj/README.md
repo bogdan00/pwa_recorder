@@ -20,6 +20,7 @@ For enduring system invariants and architectural decisions backing these journey
 | [CUJ-10](./CUJ-10-local-master-export-compare.md) | Local Lossless Master Archival, Multi-Bitrate Export & Quality Lab (Blind A/B Threshold Finder) | P1 | [`e2e/cuj-10-local-master-export-compare.spec.ts`](../e2e/cuj-10-local-master-export-compare.spec.ts) |
 | [CUJ-11](./CUJ-11-history-back-forward-navigation.md) | Mobile Back & Forward History Navigation, Sheet Dismissal & Recording Exit Guard | P0 | [`e2e/cuj-11-history-back-forward-navigation.spec.ts`](../e2e/cuj-11-history-back-forward-navigation.spec.ts) |
 | [CUJ-12](./CUJ-12-import-custom-audio.md) | Import Custom Audio Files & Rescan Book Folder in Google Drive | P1 | [`e2e/cuj-12-import-custom-audio.spec.ts`](../e2e/cuj-12-import-custom-audio.spec.ts) |
+| [CUJ-13](./CUJ-13-yoto-myo-upload.md) | Send & Update Audiobook on Yoto Make Your Own (MYO) | P1 | [`e2e/cuj-13-yoto-myo-upload.spec.ts`](../e2e/cuj-13-yoto-myo-upload.spec.ts) |
 
 ## Running All CUJ E2E Tests
 

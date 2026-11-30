@@ -13,6 +13,7 @@ import {
   probeAudioCapabilities,
 } from '../audio/qualityPresets';
 import type { GoogleAuthState } from '../drive/googleAuth';
+import type { YotoAuthState } from '../yoto/yotoAuth';
 import { useMicTest } from '../hooks/useMicTest';
 import type { PwaInstallState } from '../pwa/installPrompt';
 import { getLocalMastersSummary } from '../storage/db';
@@ -22,6 +23,7 @@ import { DiagnosticsSettingsSection } from './settings/DiagnosticsSettingsSectio
 import { DriveSyncSettingsSection } from './settings/DriveSyncSettingsSection';
 import { QualitySettingsSection } from './settings/QualitySettingsSection';
 import { StorageAppSection } from './settings/StorageAppSection';
+import { YotoSettingsSection } from './settings/YotoSettingsSection';
 import './SettingsSheet.css';
 
 export type SettingsTab = 'recording' | 'drive' | 'app' | 'debug';
@@ -32,6 +34,7 @@ interface SettingsSheetProps {
   onTabChange?: (tab: SettingsTab) => void;
   settings: AppSettings;
   authState: GoogleAuthState;
+  yotoAuthState?: YotoAuthState;
   pwaInstallState?: PwaInstallState;
   isSyncing: boolean;
   syncStatusMessage: string | null;
@@ -45,6 +48,8 @@ interface SettingsSheetProps {
   onInstallApp?: () => void;
   onConnectDrive: () => void;
   onSignOutDrive: () => void;
+  onConnectYoto?: () => void;
+  onSignOutYoto?: () => void;
   onSyncAll: () => void;
   onOpenShareLibrary: () => void;
   onJoinSharedFolder: (input: string) => Promise<void>;
@@ -74,6 +79,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onTabChange,
   settings,
   authState,
+  yotoAuthState,
   pwaInstallState,
   isSyncing,
   syncStatusMessage,
@@ -87,6 +93,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onInstallApp,
   onConnectDrive,
   onSignOutDrive,
+  onConnectYoto,
+  onSignOutYoto,
   onSyncAll,
   onOpenShareLibrary,
   onJoinSharedFolder,
@@ -341,23 +349,32 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           )}
 
           {activeTab === 'drive' && (
-            <DriveSyncSettingsSection
-              settings={settings}
-              authState={authState}
-              isSyncing={isSyncing}
-              syncStatusMessage={syncStatusMessage}
-              unsharedPersonalBooksCount={unsharedPersonalBooksCount}
-              onUpdateSettings={onUpdateSettings}
-              onConnectDrive={onConnectDrive}
-              onSignOutDrive={onSignOutDrive}
-              onSyncAll={onSyncAll}
-              onOpenShareLibrary={onOpenShareLibrary}
-              onJoinSharedFolder={onJoinSharedFolder}
-              onPickSharedFolder={onPickSharedFolder}
-              onSharePersonalBooksToLibrary={onSharePersonalBooksToLibrary}
-              onSwitchToPersonalLibrary={onSwitchToPersonalLibrary}
-              onUnlinkSharedBook={onUnlinkSharedBook}
-            />
+            <>
+              <DriveSyncSettingsSection
+                settings={settings}
+                authState={authState}
+                isSyncing={isSyncing}
+                syncStatusMessage={syncStatusMessage}
+                unsharedPersonalBooksCount={unsharedPersonalBooksCount}
+                onUpdateSettings={onUpdateSettings}
+                onConnectDrive={onConnectDrive}
+                onSignOutDrive={onSignOutDrive}
+                onSyncAll={onSyncAll}
+                onOpenShareLibrary={onOpenShareLibrary}
+                onJoinSharedFolder={onJoinSharedFolder}
+                onPickSharedFolder={onPickSharedFolder}
+                onSharePersonalBooksToLibrary={onSharePersonalBooksToLibrary}
+                onSwitchToPersonalLibrary={onSwitchToPersonalLibrary}
+                onUnlinkSharedBook={onUnlinkSharedBook}
+              />
+              {yotoAuthState && onConnectYoto && onSignOutYoto && (
+                <YotoSettingsSection
+                  yotoAuthState={yotoAuthState}
+                  onConnectYoto={onConnectYoto}
+                  onSignOutYoto={onSignOutYoto}
+                />
+              )}
+            </>
           )}
 
           {activeTab === 'app' && (

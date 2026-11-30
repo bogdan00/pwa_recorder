@@ -1,0 +1,176 @@
+.yoto-sheet-panel {
+  max-width: 560px;
+}
+
+.yoto-sheet-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.yoto-sheet-subtitle {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.yoto-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.yoto-card--success {
+  background: var(--accent-sage-soft);
+  border-color: var(--accent-sage-border);
+}
+
+.yoto-card--warning {
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber-border);
+}
+
+.yoto-card--error {
+  background: var(--accent-danger-soft);
+  border-color: var(--accent-danger-border);
+}
+
+.yoto-card__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.yoto-card__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.yoto-card__copy {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.yoto-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.yoto-mode-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.yoto-mode-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.yoto-mode-option--active {
+  border-color: var(--accent-amber);
+  background: var(--accent-amber-soft);
+}
+
+.yoto-mode-option__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.yoto-mode-option__label {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.yoto-mode-option__hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.yoto-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-primary);
+}
+
+.yoto-progress-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.yoto-progress-bar__fill {
+  height: 100%;
+  background: var(--accent-amber);
+  transition: width 200ms var(--ease-out);
+}
+
+.yoto-progress-detail {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.yoto-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.yoto-actions__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.yoto-actions__row .btn {
+  flex: 1 1 140px;
+}
+
+.yoto-next-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}

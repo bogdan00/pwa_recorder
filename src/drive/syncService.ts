@@ -377,6 +377,8 @@ export async function pullSingleBookFolderFromDrive(
       accessRole: detectedRole,
       importedFrom: remoteMeta.importedFrom,
       deletedRecordingIds: mergedDeletedIds.length ? mergedDeletedIds : undefined,
+      yotoCardId: existingLocal?.yotoCardId,
+      yotoLastSyncedAt: existingLocal?.yotoLastSyncedAt,
       syncStatus:
         existingLocal?.syncStatus === 'pending_upload' && detectedRole !== 'reader'
           ? 'pending_upload'

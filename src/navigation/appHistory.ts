@@ -17,6 +17,7 @@ export type NavigationOverlay =
   | { kind: 'theme' }
   | { kind: 'book-editor'; projectId: string | null }
   | { kind: 'import-audio'; projectId: string }
+  | { kind: 'yoto-upload'; projectId: string }
   | { kind: 'share'; scope: 'library' }
   | { kind: 'share'; scope: 'book'; projectId: string }
   | { kind: 'ios-install' }
@@ -163,6 +164,13 @@ export function overlaysEqual(
     if (
       x.kind === 'import-audio' &&
       y.kind === 'import-audio' &&
+      x.projectId !== y.projectId
+    ) {
+      return false;
+    }
+    if (
+      x.kind === 'yoto-upload' &&
+      y.kind === 'yoto-upload' &&
       x.projectId !== y.projectId
     ) {
       return false;

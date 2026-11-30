@@ -39,6 +39,7 @@ export default defineConfig(({ command, isPreview }) => {
           'icons/icon-512.png',
           'icons/icon-maskable-512.png',
           'audio/pcm-capture-worklet.js',
+          'yoto-callback.html',
         ],
         manifest: {
           id: base,
@@ -76,6 +77,7 @@ export default defineConfig(({ command, isPreview }) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+          navigateFallbackDenylist: [/\/yoto-callback\.html$/],
           cleanupOutdatedCaches: true,
           runtimeCaching: [
             {
