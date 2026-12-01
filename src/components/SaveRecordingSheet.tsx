@@ -37,6 +37,7 @@ export interface SaveRecordingSheetProps {
   onDetectChapterTitle?: (options: {
     signal: AbortSignal;
     onProgress: (update: ChapterTitleProgress) => void;
+    forceFresh?: boolean;
   }) => Promise<ChapterTitleDetectionResult>;
   isZeroDownloadAiReady?: () => Promise<boolean>;
   isOnDeviceModelCached?: () => Promise<boolean>;
@@ -96,7 +97,7 @@ export const SaveRecordingSheet: React.FC<SaveRecordingSheetProps> = ({
   }, []);
 
   const runDetectionForEpoch = useCallback(
-    (epoch: number) => {
+    (epoch: number, forceFresh = false) => {
       const detect = detectCbRef.current;
       if (!detect) return;
       cancelActiveDetection();
@@ -105,6 +106,7 @@ export const SaveRecordingSheet: React.FC<SaveRecordingSheetProps> = ({
 
       void detect({
         signal: controller.signal,
+        forceFresh,
         onProgress: (update) => {
           if (controller.signal.aborted) return;
           dispatch({
@@ -226,7 +228,7 @@ export const SaveRecordingSheet: React.FC<SaveRecordingSheetProps> = ({
     }
     const nextEpoch = epochRef.current + 1;
     dispatch({ type: 'trigger_detect' });
-    runDetectionForEpoch(nextEpoch);
+    runDetectionForEpoch(nextEpoch, true);
   };
 
   const handleSubmit = (e: React.FormEvent) => {

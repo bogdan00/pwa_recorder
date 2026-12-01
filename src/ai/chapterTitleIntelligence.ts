@@ -78,20 +78,51 @@ export interface ChapterTitleDetectOptions {
   transcribeAudio?: TranscriberFn;
 }
 
+/**
+ * Minimum recorded duration before spawning background chapter-title
+ * recognition while recording (12s captures speech onset + opening sentence +
+ * pause while keeping short takes and perf benchmarks completely untouched).
+ */
+export const EARLY_CHAPTER_TITLE_TRIGGER_MS = 12_000;
+
+/**
+ * Opening-audio boundary (ms): punching in or trimming before this timestamp
+ * invalidates any early-detected chapter title for the current take.
+ */
+export const EARLY_CHAPTER_TITLE_OPENING_WINDOW_MS = 15_000;
+
 interface StoryTapeChapterTitleTestHook {
   transcribeAudio?: TranscriberFn;
+  /** Optional override (ms) for deterministic zero-sleep E2E testing of live early recognition. */
+  earlyTriggerMinMs?: number;
 }
 
-function getTestTranscriberHook(): TranscriberFn | undefined {
+function getChapterTitleTestHook(): StoryTapeChapterTitleTestHook | undefined {
   if (typeof window === 'undefined') return undefined;
-  const hook = (
+  return (
     window as unknown as {
       __STORYTAPE_CHAPTER_TITLE_TEST_HOOK__?: StoryTapeChapterTitleTestHook;
     }
   ).__STORYTAPE_CHAPTER_TITLE_TEST_HOOK__;
+}
+
+function getTestTranscriberHook(): TranscriberFn | undefined {
+  const hook = getChapterTitleTestHook();
   return typeof hook?.transcribeAudio === 'function'
     ? hook.transcribeAudio
     : undefined;
+}
+
+export function getEarlyTitleTriggerMs(): number {
+  const override = getChapterTitleTestHook()?.earlyTriggerMinMs;
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return override;
+  }
+  return EARLY_CHAPTER_TITLE_TRIGGER_MS;
+}
+
+export function hasChapterTitleTestHook(): boolean {
+  return Boolean(getTestTranscriberHook());
 }
 
 function normalizeTranscriberResult(

@@ -151,6 +151,16 @@ async function getOrCreateBundle(
     const tf = await import('@huggingface/transformers');
     tf.env.allowLocalModels = false;
     tf.env.useBrowserCache = true;
+    // Leave at least half the CPU cores free so background recognition during
+    // active recording never competes with audio capture or 60fps canvas rAF.
+    const wasmBackend = tf.env?.backends?.onnx?.wasm;
+    if (wasmBackend) {
+      const cores =
+        typeof self !== 'undefined' && self.navigator?.hardwareConcurrency
+          ? self.navigator.hardwareConcurrency
+          : 2;
+      wasmBackend.numThreads = Math.max(1, Math.min(2, Math.floor(cores / 2)));
+    }
 
     const progressCallback = (info: {
       status?: string;

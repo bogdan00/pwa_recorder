@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Mic,
   Moon,
   Pause,
   Play,
   Scissors,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
   Undo2,
@@ -35,10 +37,17 @@ import { RecordingQualitySheet } from '../components/RecordingQualitySheet';
 import { SaveRecordingSheet } from '../components/SaveRecordingSheet';
 import { WaveformCanvas } from '../components/WaveformCanvas';
 import {
+  type ChapterTitleDetectionResult,
   detectChapterTitleFromPcm,
+  EARLY_CHAPTER_TITLE_OPENING_WINDOW_MS,
+  getEarlyTitleTriggerMs,
   isZeroDownloadBuiltInAudioAiReady,
 } from '../ai/chapterTitleIntelligence';
-import { getOnDeviceAiCacheSummary } from '../ai/whisperWorkerClient';
+import { extractOpeningSpeechSnippet } from '../ai/openingAudioSnippet';
+import {
+  getOnDeviceAiCacheSummary,
+  subscribeModelDownloadState,
+} from '../ai/whisperWorkerClient';
 import './RecordingStudioView.css';
 
 export interface SavedStudioRecording {
@@ -126,6 +135,148 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
 
+  // Early background on-device chapter title recognition (cached/built-in only, >= 12s)
+  const [earlyTitle, setEarlyTitle] = useState<{
+    status: 'idle' | 'analyzing' | 'done';
+    result: ChapterTitleDetectionResult | null;
+  }>({ status: 'idle', result: null });
+  const earlyEligibleRef = useRef(false);
+  const earlyStartedRef = useRef(false);
+  const earlyLastProbeMsRef = useRef(0);
+  const earlyEpochRef = useRef(0);
+  const earlyAbortRef = useRef<AbortController | null>(null);
+  const earlyPromiseRef = useRef<Promise<ChapterTitleDetectionResult> | null>(
+    null,
+  );
+  const earlyResultRef = useRef<ChapterTitleDetectionResult | null>(null);
+  const earlyContextRef = useRef({
+    projectTitle: project.title,
+    projectLanguage: project.language,
+    nextChapterNumber: existingRecordingCount + 1,
+    modelTier: settings.autoChapterTitleModel,
+  });
+  earlyContextRef.current = {
+    projectTitle: project.title,
+    projectLanguage: project.language,
+    nextChapterNumber: existingRecordingCount + 1,
+    modelTier: settings.autoChapterTitleModel,
+  };
+
+  const resetEarlyRecognition = useCallback(() => {
+    earlyEpochRef.current += 1;
+    if (earlyAbortRef.current) {
+      earlyAbortRef.current.abort();
+      earlyAbortRef.current = null;
+    }
+    earlyStartedRef.current = false;
+    earlyLastProbeMsRef.current = 0;
+    earlyPromiseRef.current = null;
+    earlyResultRef.current = null;
+    setEarlyTitle((prev) =>
+      prev.status === 'idle' && prev.result === null
+        ? prev
+        : { status: 'idle', result: null },
+    );
+  }, []);
+
+  const triggerEarlyBackgroundRecognition = useCallback(() => {
+    if (earlyStartedRef.current || !earlyEligibleRef.current) return;
+    const now = performance.now();
+    if (now - earlyLastProbeMsRef.current < 400) return;
+    earlyLastProbeMsRef.current = now;
+
+    const engine = engineRef.current;
+    if (!engine) return;
+    const opening = engine.extractOpeningAudio(25);
+    if (!opening) return;
+
+    // Wait until actual speech has started AND enough post-speech audio is captured
+    // (avoids misfiring with `no_speech` during leading room silence or page turns).
+    const triggerSec = getEarlyTitleTriggerMs() / 1000;
+    const minSpeechSnippetSec = Math.min(10, triggerSec);
+    const probeSnippet = extractOpeningSpeechSnippet(
+      opening.channels,
+      opening.sampleRate,
+    );
+    if (!probeSnippet.hasSpeech || probeSnippet.durationSec < minSpeechSnippetSec) {
+      return;
+    }
+
+    earlyStartedRef.current = true;
+    const epoch = earlyEpochRef.current + 1;
+    earlyEpochRef.current = epoch;
+    const controller = new AbortController();
+    earlyAbortRef.current = controller;
+    setEarlyTitle({ status: 'analyzing', result: null });
+
+    const ctx = earlyContextRef.current;
+    const promise = detectChapterTitleFromPcm(
+      {
+        channels: opening.channels,
+        sampleRate: opening.sampleRate,
+        bookTitle: ctx.projectTitle,
+        bookLanguage: ctx.projectLanguage,
+        nextChapterNumber: ctx.nextChapterNumber,
+        modelTier: ctx.modelTier,
+      },
+      { signal: controller.signal },
+    );
+    earlyPromiseRef.current = promise;
+
+    void promise
+      .then((res) => {
+        if (controller.signal.aborted || earlyEpochRef.current !== epoch) return;
+        earlyPromiseRef.current = null;
+        earlyResultRef.current = res;
+        setEarlyTitle({ status: 'done', result: res });
+      })
+      .catch(() => {
+        if (controller.signal.aborted || earlyEpochRef.current !== epoch) return;
+        earlyPromiseRef.current = null;
+        setEarlyTitle({ status: 'idle', result: null });
+      });
+  }, []);
+
+  const triggerEarlyRef = useRef(triggerEarlyBackgroundRecognition);
+  triggerEarlyRef.current = triggerEarlyBackgroundRecognition;
+
+  // Pure local eligibility probe (zero network): only run during active recording
+  // if Built-in AI is ready OR the selected Whisper tier is already cached offline.
+  useEffect(() => {
+    let cancelled = false;
+    if (settings.autoChapterTitle === 'off') {
+      earlyEligibleRef.current = false;
+      resetEarlyRecognition();
+      return;
+    }
+    const checkEligibility = () => {
+      void Promise.all([
+        isZeroDownloadBuiltInAudioAiReady(project.language).catch(() => false),
+        getOnDeviceAiCacheSummary()
+          .then((s) => Boolean(s.tiers[settings.autoChapterTitleModel]?.cached))
+          .catch(() => false),
+      ]).then(([builtInReady, tierCached]) => {
+        if (cancelled) return;
+        earlyEligibleRef.current = builtInReady || tierCached;
+      });
+    };
+    checkEligibility();
+    const unsubDownload = subscribeModelDownloadState((next) => {
+      if (next.status === 'ready') {
+        checkEligibility();
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubDownload();
+    };
+  }, [
+    project.language,
+    resetEarlyRecognition,
+    settings.autoChapterTitle,
+    settings.autoChapterTitleModel,
+  ]);
+
   const saveTransientIdRef = useRef<string | null>(null);
   const exitingRef = useRef(false);
   const timerElRef = useRef<HTMLDivElement | null>(null);
@@ -146,6 +297,10 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
     return () => {
       if (blackoutWakeTimerRef.current !== null) {
         window.clearTimeout(blackoutWakeTimerRef.current);
+      }
+      if (earlyAbortRef.current) {
+        earlyAbortRef.current.abort();
+        earlyAbortRef.current = null;
       }
       saveTransientIdRef.current = null;
     };
@@ -188,6 +343,14 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
           blackoutTimerElRef.current.textContent = secText;
         }
       }
+      if (
+        !earlyStartedRef.current &&
+        earlyEligibleRef.current &&
+        playheadMs >= getEarlyTitleTriggerMs() &&
+        engine.getSnapshot().phase === 'recording'
+      ) {
+        triggerEarlyRef.current();
+      }
     });
     const unsubQuality = engine.subscribeQuality((next) => {
       const prev = qualityReportRef.current;
@@ -215,8 +378,9 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
   // Load recoverable draft separately without tearing down engine subscriptions
   useEffect(() => {
     if (!resumeDraftId) return;
+    resetEarlyRecognition();
     void engineRef.current?.loadDraft(resumeDraftId);
-  }, [resumeDraftId]);
+  }, [resumeDraftId, resetEarlyRecognition]);
 
   const hasUnsaved = snap.durationMs > 0 || snap.phase === 'recording';
 
@@ -341,6 +505,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
   const handlePunchIn = async () => {
     setStudioError(null);
     const engine = engineRef.current!;
+    const punchStartMs = snap.playheadMs;
     try {
       const res = await engine.punchInFromPlayhead(
         settings.audioDevice,
@@ -348,10 +513,13 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
         settings.keepScreenAwake,
         { backgroundKeepalive: settings.backgroundRecordingKeepalive },
       );
+      if (punchStartMs < EARLY_CHAPTER_TITLE_OPENING_WINDOW_MS) {
+        resetEarlyRecognition();
+      }
       if (res.usedFallbackDevice && res.fallbackReason) {
         onToast(res.fallbackReason);
       } else {
-        onToast(`Re-recording from ${formatDurationMs(snap.playheadMs)}`);
+        onToast(`Re-recording from ${formatDurationMs(punchStartMs)}`);
       }
     } catch (err) {
       setStudioError(
@@ -362,7 +530,10 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
 
   const handleUndoTrim = async () => {
     const ok = await engineRef.current!.undoLastTrim();
-    if (ok) onToast('Restored trimmed audio');
+    if (ok) {
+      resetEarlyRecognition();
+      onToast('Restored trimmed audio');
+    }
   };
 
   const openSaveSheet = () => {
@@ -404,8 +575,12 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
 
   const handleStopHere = async () => {
     if (snap.durationMs === 0 || snap.playheadMs < 150) return;
+    const trimTargetMs = snap.playheadMs;
     const res = await engineRef.current!.trimToPlayhead();
     if (res.newDurationMs <= 0) return;
+    if (trimTargetMs < EARLY_CHAPTER_TITLE_OPENING_WINDOW_MS) {
+      resetEarlyRecognition();
+    }
     openSaveSheet();
   };
 
@@ -467,6 +642,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
       cancelLabel: 'Keep Recording',
       tone: 'danger',
       onConfirm: async () => {
+        resetEarlyRecognition();
         await engineRef.current!.discard();
         onToast('Take discarded');
       },
@@ -547,12 +723,51 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
             )}
           </div>
 
-          <div className="studio-timer-sub">
-            {isScrubbedBack
-              ? `Scrubbed · ${formatDurationMs(snap.durationMs, { showTenths: true })} total`
-              : snap.phase === 'playing'
-                ? `Previewing · ${formatDurationMs(snap.durationMs, { showTenths: true })} total`
-                : '\u00A0'}
+          <div className="studio-timer-sub" aria-live="polite">
+            {isScrubbedBack ? (
+              `Scrubbed · ${formatDurationMs(snap.durationMs, { showTenths: true })} total`
+            ) : snap.phase === 'playing' ? (
+              `Previewing · ${formatDurationMs(snap.durationMs, { showTenths: true })} total`
+            ) : earlyTitle.status === 'analyzing' ? (
+              <span
+                className="studio-early-title-pill"
+                data-testid="studio-early-title-pill"
+                data-early-title-status="analyzing"
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                <span className="studio-early-title-pill__text">
+                  Reading chapter title…
+                </span>
+              </span>
+            ) : earlyTitle.status === 'done' &&
+              earlyTitle.result?.status === 'detected' &&
+              earlyTitle.result.title ? (
+              <span
+                className="studio-early-title-pill studio-early-title-pill--detected"
+                data-testid="studio-early-title-pill"
+                data-early-title-status="detected"
+                title={`AI recognized chapter title: ${earlyTitle.result.title}`}
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                <span className="studio-early-title-pill__text">
+                  {earlyTitle.result.title}
+                </span>
+              </span>
+            ) : earlyTitle.status === 'done' &&
+              earlyTitle.result?.status === 'no_title' ? (
+              <span
+                className="studio-early-title-pill studio-early-title-pill--no-title"
+                data-testid="studio-early-title-pill"
+                data-early-title-status="no_title"
+              >
+                <Check size={12} aria-hidden="true" />
+                <span className="studio-early-title-pill__text">
+                  Opening scanned · {defaultRecordingName}
+                </span>
+              </span>
+            ) : (
+              '\u00A0'
+            )}
           </div>
         </section>
 
@@ -851,10 +1066,50 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
         isZeroDownloadAiReady={() =>
           isZeroDownloadBuiltInAudioAiReady(project.language)
         }
-        isOnDeviceModelCached={async () =>
-          (await getOnDeviceAiCacheSummary()).cached
-        }
-        onDetectChapterTitle={async ({ signal, onProgress }) => {
+        isOnDeviceModelCached={async () => {
+          if (earlyResultRef.current || earlyPromiseRef.current) return true;
+          const summary = await getOnDeviceAiCacheSummary();
+          return (
+            Boolean(summary.tiers[settings.autoChapterTitleModel]?.cached) ||
+            summary.cached
+          );
+        }}
+        onDetectChapterTitle={async ({ signal, onProgress, forceFresh }) => {
+          if (!forceFresh && earlyResultRef.current) {
+            return earlyResultRef.current;
+          }
+          if (!forceFresh && earlyPromiseRef.current) {
+            onProgress({
+              phase: 'analyzing',
+              detail: 'Finishing chapter title recognition…',
+            });
+            const inFlight = earlyPromiseRef.current;
+            const joined = await new Promise<ChapterTitleDetectionResult | null>(
+              (resolve, reject) => {
+                if (signal.aborted) {
+                  reject(new DOMException('Aborted', 'AbortError'));
+                  return;
+                }
+                const onAbort = () =>
+                  reject(new DOMException('Aborted', 'AbortError'));
+                signal.addEventListener('abort', onAbort, { once: true });
+                inFlight.then(
+                  (res) => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve(res);
+                  },
+                  () => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve(null);
+                  },
+                );
+              },
+            );
+            if (joined) {
+              return joined;
+            }
+          }
+
           const opening = engineRef.current?.extractOpeningAudio(40);
           if (!opening) {
             return {
@@ -864,7 +1119,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
               engine: 'whisper-on-device',
             };
           }
-          return detectChapterTitleFromPcm(
+          const fresh = await detectChapterTitleFromPcm(
             {
               channels: opening.channels,
               sampleRate: opening.sampleRate,
@@ -875,6 +1130,12 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
             },
             { signal, onProgress },
           );
+          if (!signal.aborted) {
+            earlyResultRef.current = fresh;
+            earlyStartedRef.current = true;
+            setEarlyTitle({ status: 'done', result: fresh });
+          }
+          return fresh;
         }}
         onToggleKeepLocalMaster={setSaveKeepMaster}
         onTogglePreview={() => {
@@ -914,6 +1175,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
                 type="button"
                 className="btn btn-danger"
                 onClick={async () => {
+                  resetEarlyRecognition();
                   await engineRef.current!.discard();
                   exitingRef.current = true;
                   setConfirmExitOpen(false);

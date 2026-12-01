@@ -19,10 +19,18 @@ A parent finishes recording an audiobook chapter and taps **Stop**. StoryTape us
    - Below the Recording Name input, a compact on-device trigger chip (`✨ Detect title from recording · On-device AI`) appears.
    - Tapping the chip enables **Smart Chapter Titles (On-Device AI)** (`autoChapterTitle: true`, persisted in `localStorage`) and immediately analyzes the opening audio snippet (~15 seconds starting from speech onset) off the main thread, showing live download/transcription progress.
 
-2. **Automatic Pre-Population When Enabled (or Built-In On-Device AI Available)**
-   - Once **Smart Chapter Titles** is enabled (via the Save dialog chip or **Studio Settings → App**), or when browser-built-in on-device multimodal AI (`LanguageModel`) is already available locally:
-   - Stop a new take and open **Name this Recording**.
-   - **Expected:** On-device analysis starts automatically in the background (Chrome Built-in AI `LanguageModel` multimodal audio when available; otherwise on-device Whisper Tiny in a Dedicated Web Worker + optional Built-in AI text refinement + deterministic audiobook title extractor).
+2. **Early Background Recognition While Recording (Zero End-of-Take Delay)**
+   - When **Auto-Title Chapters** is not `'off'` and an on-device engine is already ready locally without downloading (Chrome Built-in AI `LanguageModel` available **or** the selected Whisper voice model tier already cached offline):
+   - Begin recording a chapter and continue past the opening threshold (`>= 12s` of audio captured).
+   - **Expected:** StoryTape automatically extracts the opening audio non-destructively and runs on-device recognition off the main thread while recording continues—without ever downloading uncached models, interrupting capture, adding animated CSS thrashing, or introducing viewport scroll.
+   - Directly beneath the live timer (in the reserved subtitle slot), a calm single-line indicator confirms progress (`Reading chapter title…`) and then displays the recognized title (e.g., `Chapter 7 — The Moonlit Attic`) or `Opening scanned · Chapter N` for prose-only openings while recording continues.
+   - Tapping **Stop** opens **Name this Recording** with the already-recognized chapter title pre-populated immediately (**0 ms delay**, zero duplicate transcription)—or seamlessly joins an already-in-flight background run without restarting.
+   - If the narrator discards the take or scrubs back into the opening `15s` to punch-in/trim, the early-detected title is invalidated cleanly so edited openings are re-analyzed fresh.
+
+3. **Automatic Pre-Population When Enabled (Short Takes or Built-In On-Device AI)**
+   - For shorter takes (stopped before the early background trigger) when **Smart Chapter Titles** is enabled (via the Save dialog chip or **Studio Settings → App**), or when browser-built-in on-device multimodal AI (`LanguageModel`) is available locally:
+   - Stop the take and open **Name this Recording**.
+   - **Expected:** On-device analysis starts automatically in the background (Chrome Built-in AI `LanguageModel` multimodal audio when available; otherwise on-device Whisper in a Dedicated Web Worker + optional Built-in AI text refinement + deterministic audiobook title extractor).
    - Once detected (e.g., opening spoken sentence `"Chapter three, the boy who lived. Mr. and Mrs. Dursley..."`), the **Recording Name** input automatically updates to `Chapter 3 — The Boy Who Lived`.
    - A compact helper strip displays the detected engine badge (`Built-in AI` / `On-device AI`), a muted preview of the heard opening line, and a 1-tap `Use "Chapter N"` revert button.
 

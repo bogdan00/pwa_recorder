@@ -350,4 +350,124 @@ test.describe('CUJ-15: On-Device Smart Chapter Title from Opening Audio', () => 
     );
     await expect(page.getByTestId('ai-model-not-downloaded-label')).toBeVisible();
   });
+
+  test('recognizes chapter title in the background while recording, displays it on the studio screen, and pre-populates Save with zero delay', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      let resolveEarly: ((val: string) => void) | null = null;
+      (
+        window as unknown as {
+          __AI_CALL_COUNT__?: number;
+          __RESOLVE_EARLY_AI__?: (val: string) => void;
+          __STORYTAPE_CHAPTER_TITLE_TEST_HOOK__?: {
+            earlyTriggerMinMs?: number;
+            transcribeAudio?: () => Promise<string>;
+          };
+        }
+      ).__AI_CALL_COUNT__ = 0;
+
+      (
+        window as unknown as {
+          __STORYTAPE_CHAPTER_TITLE_TEST_HOOK__?: {
+            earlyTriggerMinMs?: number;
+            transcribeAudio?: () => Promise<string>;
+          };
+        }
+      ).__STORYTAPE_CHAPTER_TITLE_TEST_HOOK__ = {
+        earlyTriggerMinMs: 350,
+        transcribeAudio: () => {
+          const w = window as unknown as { __AI_CALL_COUNT__: number };
+          w.__AI_CALL_COUNT__ += 1;
+          if (w.__AI_CALL_COUNT__ === 1) {
+            return new Promise<string>((resolve) => {
+              resolveEarly = resolve;
+            });
+          }
+          return Promise.resolve(
+            'Chapter 7: The Moonlit Attic (Updated). The floorboards creaked softly.',
+          );
+        },
+      };
+
+      (
+        window as unknown as { __RESOLVE_EARLY_AI__?: (val: string) => void }
+      ).__RESOLVE_EARLY_AI__ = (val: string) => {
+        resolveEarly?.(val);
+      };
+    });
+
+    await page.goto('./');
+
+    // Seed transformers-cache with the default balanced (whisper-base) model
+    await page.evaluate(async () => {
+      const cache = await caches.open('transformers-cache');
+      await cache.put(
+        new Request(
+          'https://huggingface.co/onnx-community/whisper-base/resolve/main/onnx/encoder_model_quantized.onnx',
+        ),
+        new Response('cached-weights', {
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': '76000000',
+          },
+        }),
+      );
+    });
+
+    await createBook(page, {
+      title: 'Attic Chronicles',
+      author: 'Parent Narrator',
+    });
+    await page.locator('#record-chapter-btn').click();
+    await expect(page.getByTestId('recording-studio-view')).toBeVisible();
+
+    // Start recording -> once >= earlyTriggerMinMs (350ms), background recognition spawns automatically
+    await page.locator('#big-record-pause-btn').click();
+    await waitForStudioTimer(page, (s) => s >= 0.5, 'early trigger timer >= 0.5s');
+
+    const pill = page.getByTestId('studio-early-title-pill');
+    await expect(pill).toBeVisible();
+    await expect(pill).toHaveAttribute('data-early-title-status', 'analyzing');
+    await expect(pill).toContainText('Reading chapter title');
+
+    // Resolve background recognition while STILL actively recording
+    await page.evaluate(() => {
+      (
+        window as unknown as { __RESOLVE_EARLY_AI__?: (v: string) => void }
+      ).__RESOLVE_EARLY_AI__?.(
+        'Chapter seven, the moonlit attic. Dust motes drifted through the silver beam.',
+      );
+    });
+
+    await expect(pill).toHaveAttribute('data-early-title-status', 'detected');
+    await expect(pill).toContainText('Chapter 7 — The Moonlit Attic');
+
+    // Confirm recording is still active and studio has zero vertical scroll
+    await expect(page.locator('.studio-status-pill')).toContainText('REC');
+    const studioScrollDelta = await page.evaluate(
+      () =>
+        document.documentElement.scrollHeight -
+        document.documentElement.clientHeight,
+    );
+    expect(studioScrollDelta).toBeLessThanOrEqual(1);
+
+    // Stop recording -> Save sheet pre-populates immediately with ZERO second AI call
+    await page.locator('#small-stop-btn').click();
+    const nameInput = page.locator('#recording-name-input');
+    await expect(nameInput).toHaveValue('Chapter 7 — The Moonlit Attic');
+
+    const callCountAfterStop = await page.evaluate(
+      () => (window as unknown as { __AI_CALL_COUNT__: number }).__AI_CALL_COUNT__,
+    );
+    expect(callCountAfterStop).toBe(1);
+
+    // Save chapter and verify persistence
+    await page.locator('#confirm-save-recording-btn').click();
+    await expect(
+      page.locator('.rec-card__title', {
+        hasText: 'Chapter 7 — The Moonlit Attic',
+      }),
+    ).toBeVisible();
+  });
 });
