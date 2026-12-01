@@ -980,3 +980,70 @@ export function resolveImportedChapterMetadata(
     embeddedMetadata,
   };
 }
+
+export interface TrackedChapterSlot {
+  id: string;
+  trackNumber?: number;
+}
+
+/**
+ * Computes the final chapter ID order when inserting `incoming` chapters into
+ * a book that already has `existingIds`.
+ *
+ * When `respectTrackNumbers` is true (default), incoming chapters that carry a
+ * positive 1-based `trackNumber` (e.g. `"2. domnul wormud..."` -> `trackNumber: 2`)
+ * are inserted at their natural 1-based slot (clamped to `[0, currentLength]`),
+ * shifting subsequent existing chapters down cleanly. Chapters without a track
+ * number are appended at the end in their original order.
+ */
+export function buildInsertedChapterOrder(
+  existingIds: readonly string[],
+  incoming: readonly TrackedChapterSlot[],
+  options?: { respectTrackNumbers?: boolean },
+): string[] {
+  const respectTrackNumbers = options?.respectTrackNumbers ?? true;
+  const order = existingIds.slice();
+
+  if (!respectTrackNumbers) {
+    for (const item of incoming) {
+      order.push(item.id);
+    }
+    return order;
+  }
+
+  const withTrack: Array<{ item: TrackedChapterSlot; originalIdx: number }> = [];
+  const withoutTrack: TrackedChapterSlot[] = [];
+
+  incoming.forEach((item, originalIdx) => {
+    if (
+      typeof item.trackNumber === 'number' &&
+      Number.isFinite(item.trackNumber) &&
+      item.trackNumber >= 1
+    ) {
+      withTrack.push({ item, originalIdx });
+    } else {
+      withoutTrack.push(item);
+    }
+  });
+
+  // Insert tracked chapters in ascending track order (stable on ties) so e.g.
+  // inserting #2 and #4 into [Ch1, Ch3, Ch5] yields [Ch1, #2, Ch3, #4, Ch5].
+  withTrack.sort((a, b) => {
+    const diff = (a.item.trackNumber ?? 0) - (b.item.trackNumber ?? 0);
+    return diff !== 0 ? diff : a.originalIdx - b.originalIdx;
+  });
+
+  for (const { item } of withTrack) {
+    const targetIdx = Math.max(
+      0,
+      Math.min(order.length, Math.floor(item.trackNumber! - 1)),
+    );
+    order.splice(targetIdx, 0, item.id);
+  }
+
+  for (const item of withoutTrack) {
+    order.push(item.id);
+  }
+
+  return order;
+}

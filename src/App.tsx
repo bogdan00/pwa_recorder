@@ -25,6 +25,7 @@ import {
   loadSettings,
   saveSettings,
 } from './storage/settings';
+import { buildInsertedChapterOrder } from './audio/audioMetadata';
 import { googleAuth } from './drive/googleAuth';
 import { shareAudioChapter } from './drive/shareUtils';
 import {
@@ -646,12 +647,29 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
     const narratorAttribution = submission.recordedBy?.trim() || undefined;
 
-    for (let idx = 0; idx < submission.items.length; idx += 1) {
-      const item = submission.items[idx];
-      const orderIndex = existing.length + idx;
+    const preparedNew = submission.items.map((item) => ({
+      id: createId('rec'),
+      item,
+    }));
+
+    const finalOrderedIds = buildInsertedChapterOrder(
+      existing.map((r) => r.id),
+      preparedNew.map(({ id, item }) => ({
+        id,
+        trackNumber: item.analysis.trackNumber,
+      })),
+      { respectTrackNumbers: submission.respectTrackNumbers ?? true },
+    );
+    const finalIndexById = new Map<string, number>(
+      finalOrderedIds.map((id, i) => [id, i]),
+    );
+
+    for (let idx = 0; idx < preparedNew.length; idx += 1) {
+      const { id, item } = preparedNew[idx];
+      const orderIndex = finalIndexById.get(id) ?? existing.length + idx;
       const itemNow = baseTime + idx;
       const rec: Recording = {
-        id: createId('rec'),
+        id,
         projectId: project.id,
         name: item.name,
         notes: item.notes?.trim() ?? '',
@@ -679,6 +697,9 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
       };
       await putRecording(rec, item.analysis.blob);
     }
+
+    // Re-index existing chapters cleanly whenever an imported chapter was inserted before the end
+    await reorderProjectRecordings(project.id, finalOrderedIds);
 
     await putProject({
       ...project,

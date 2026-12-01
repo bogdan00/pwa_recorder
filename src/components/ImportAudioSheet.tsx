@@ -18,6 +18,7 @@ import {
   naturalSortFiles,
   type ImportedAudioAnalysis,
 } from '../audio/audioImporter';
+import { buildInsertedChapterOrder } from '../audio/audioMetadata';
 import {
   formatBytes,
   formatDurationMs,
@@ -34,6 +35,7 @@ export interface ImportAudioSubmissionItem {
 export interface ImportAudioSubmission {
   items: ImportAudioSubmissionItem[];
   recordedBy?: string;
+  respectTrackNumbers?: boolean;
 }
 
 interface QueuedAudioItem {
@@ -304,6 +306,30 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
     0,
   );
 
+  const respectTrackNumbers = !userReorderedRef.current;
+
+  const previewTargetSlotByKey = (() => {
+    const existingPlaceholders = Array.from(
+      { length: existingChapterCount },
+      (_, i) => `__existing_${i}`,
+    );
+    const ordered = buildInsertedChapterOrder(
+      existingPlaceholders,
+      readyItems.map((i) => ({
+        id: i.key,
+        trackNumber: i.analysis.trackNumber,
+      })),
+      { respectTrackNumbers },
+    );
+    const map = new Map<string, number>();
+    ordered.forEach((id, idx) => {
+      if (!id.startsWith('__existing_')) {
+        map.set(id, idx + 1);
+      }
+    });
+    return map;
+  })();
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
@@ -317,6 +343,7 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
           analysis: item.analysis,
         })),
         recordedBy: narrator.trim() || undefined,
+        respectTrackNumbers,
       });
     } catch (err) {
       setSubmitError(
@@ -477,10 +504,20 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
 
               <div className="import-queue" role="list" aria-label="Selected audio files">
                 {items.map((item, idx) => {
-                  const chapterNumber =
+                  const defaultSeqSlot =
                     item.status === 'ready'
                       ? existingChapterCount + ++readySequence
                       : null;
+                  const chapterNumber =
+                    item.status === 'ready'
+                      ? (previewTargetSlotByKey.get(item.key) ?? defaultSeqSlot)
+                      : null;
+                  const willInsertEarlier =
+                    respectTrackNumbers &&
+                    typeof item.analysis?.trackNumber === 'number' &&
+                    chapterNumber !== null &&
+                    existingChapterCount > 0 &&
+                    chapterNumber <= existingChapterCount;
 
                   return (
                     <div
@@ -540,7 +577,10 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
                       ) : (
                         <>
                           <div className="import-item__top">
-                            <span className="import-item__index font-mono">
+                            <span
+                              className="import-item__index font-mono"
+                              data-testid={`import-item-slot-${idx}`}
+                            >
                               {String(chapterNumber ?? idx + 1).padStart(2, '0')}
                             </span>
                             <input
@@ -613,7 +653,9 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
                                   }
                                 >
                                   <Tag size={11} aria-hidden="true" />
-                                  From audio tag
+                                  {willInsertEarlier
+                                    ? `Inserts at #${chapterNumber} · Audio tag`
+                                    : 'From audio tag'}
                                 </span>
                               )}
                             </div>

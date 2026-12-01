@@ -834,5 +834,70 @@ test.describe('CUJ-12: Import Custom Audio Files into a Book', () => {
       'Cititoarea',
       'Domnul wormwood',
     ]);
+
+    // Now import a third chapter ("3. palaria") first so book has [Cititoarea, Domnul wormwood, Palaria],
+    // then import a chapter prefixed "2. ..." into the middle -> must insert at Chapter #2 (not at the end!)
+    const ch3Wav = createTaggedWav({
+      INAM: '2026-11-15 16.00.00',
+      ICMT: '3. palaria si lipiciul',
+      IART: 'Bogdan',
+    });
+    await page.locator('#import-audio-btn').click();
+    await page.locator('#import-audio-file-input').setInputFiles([
+      {
+        name: '2026-11-15 16.00.00.wav',
+        mimeType: 'audio/wav',
+        buffer: ch3Wav,
+      },
+    ]);
+    await expect(page.getByTestId('import-item-0')).toHaveAttribute(
+      'data-status',
+      'ready',
+    );
+    await page.locator('#confirm-import-audio-btn').click();
+    await expect(page.locator('#import-audio-sheet')).toBeHidden();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Domnul wormwood',
+      'Palaria si lipiciul',
+    ]);
+
+    // Import a new "2. domnul wormud cel mai grozav..." into this 3-chapter book -> inserts right at #2!
+    const insertAt2Wav = createTaggedWav({
+      INAM: '2026-11-15 15.30.08',
+      ICMT: '2. domnul wormud cel mai grozav vânzător de mașini',
+      IART: 'Bogdan',
+    });
+    await page.locator('#import-audio-btn').click();
+    await page.locator('#import-audio-file-input').setInputFiles([
+      {
+        name: '2026-11-15 15.30.08.wav',
+        mimeType: 'audio/wav',
+        buffer: insertAt2Wav,
+      },
+    ]);
+    const midItem = page.getByTestId('import-item-0');
+    await expect(midItem).toHaveAttribute('data-status', 'ready');
+    await expect(page.getByTestId('import-item-slot-0')).toHaveText('02');
+    await expect(midItem.getByTestId('import-item-tag-badge')).toContainText(
+      'Inserts at #2',
+    );
+    await page.locator('#confirm-import-audio-btn').click();
+    await expect(page.locator('#import-audio-sheet')).toBeHidden();
+
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Domnul wormud cel mai grozav vânzător de mașini',
+      'Domnul wormwood',
+      'Palaria si lipiciul',
+    ]);
+
+    await page.reload();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Domnul wormud cel mai grozav vânzător de mașini',
+      'Domnul wormwood',
+      'Palaria si lipiciul',
+    ]);
   });
 });

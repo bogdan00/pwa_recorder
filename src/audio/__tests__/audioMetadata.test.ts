@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildInsertedChapterOrder,
   extractAudioMetadataFromBlob,
   isGenericRecorderTitle,
   parseLeadingTrackAndTitle,
@@ -320,5 +321,41 @@ describe('audioMetadata container parser & smart chapter resolution', () => {
       trackNumber: 4,
       cleanTitle: 'Lavender',
     });
+  });
+
+  it('inserts imported chapters with embedded track numbers into their natural 1-based book slots', () => {
+    // Inserting "2. domnul wormud..." into a 5-chapter book puts it at index 1 (2nd chapter)
+    expect(
+      buildInsertedChapterOrder(
+        ['ch1', 'bruce', 'lavender', 'exam', 'honey'],
+        [{ id: 'wormud', trackNumber: 2 }],
+      ),
+    ).toEqual(['ch1', 'wormud', 'bruce', 'lavender', 'exam', 'honey']);
+
+    // Multi-chapter out-of-order import inserts #2 then #4 into exact slots, appending untagged
+    expect(
+      buildInsertedChapterOrder(
+        ['ch1', 'ch3', 'ch5'],
+        [
+          { id: 'bonus' },
+          { id: 'new4', trackNumber: 4 },
+          { id: 'new2', trackNumber: 2 },
+        ],
+      ),
+    ).toEqual(['ch1', 'new2', 'ch3', 'new4', 'ch5', 'bonus']);
+
+    // High track numbers clamp safely to end without sparse gaps
+    expect(
+      buildInsertedChapterOrder(['ch1', 'ch2'], [{ id: 'ch9', trackNumber: 9 }]),
+    ).toEqual(['ch1', 'ch2', 'ch9']);
+
+    // Manual order override appends in chosen order
+    expect(
+      buildInsertedChapterOrder(
+        ['ch1', 'ch2', 'ch3'],
+        [{ id: 'wormud', trackNumber: 2 }],
+        { respectTrackNumbers: false },
+      ),
+    ).toEqual(['ch1', 'ch2', 'ch3', 'wormud']);
   });
 });

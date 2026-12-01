@@ -306,6 +306,7 @@ export const JOURNEY_IMPACT_RULES = [
       'src/views/ProjectDetailView.*',
       'src/components/BookEditorSheet.*',
       'src/components/BookCover.*',
+      'src/components/ChapterReorderList.*',
       'src/components/RecordingCard.*',
       'src/components/ConfirmDialog*',
       'src/components/__tests__/ConfirmDialog.test.tsx',

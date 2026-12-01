@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUpDown,
   Cloud,
   CloudUpload,
   Download,
@@ -25,6 +26,7 @@ import type {
 import { usePlayer } from '../player/PlayerContext';
 import { formatBookNarrators, formatHumanDuration } from '../utils/format';
 import { BookCover } from '../components/BookCover';
+import { ChapterReorderList } from '../components/ChapterReorderList';
 import { useConfirm } from '../components/ConfirmDialogContext';
 import { RecordingCard } from '../components/RecordingCard';
 import './ProjectDetailView.css';
@@ -86,12 +88,14 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
 }) => {
   const player = usePlayer();
   const confirm = useConfirm();
+  const [reorderMode, setReorderMode] = useState(false);
   const totalMs = recordings.reduce((acc, r) => acc + r.durationMs, 0);
   const derivedNarrator = formatBookNarrators(recordings);
   const completedIds = new Set(progress?.completedRecordingIds ?? []);
   const isImported = Boolean(project.importedFrom);
   const isDriveReadOnly = project.accessRole === 'reader';
   const isReadOnly = isDriveReadOnly || isImported;
+  const canReorder = !isReadOnly && recordings.length >= 2;
 
   const hasPendingSync =
     !isReadOnly &&
@@ -450,11 +454,25 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
         <section className="chapters-section" aria-label="Recorded chapters">
           <div className="chapters-section__header">
             <h2 className="chapters-section__title">Chapters</h2>
-            <span className="chapters-section__summary">
-              {recordings.length}{' '}
-              {recordings.length === 1 ? 'recording' : 'recordings'}
-              {totalMs > 0 ? ` · ${formatHumanDuration(totalMs)}` : ''}
-            </span>
+            <div className="chapters-section__header-right">
+              <span className="chapters-section__summary">
+                {recordings.length}{' '}
+                {recordings.length === 1 ? 'recording' : 'recordings'}
+                {totalMs > 0 ? ` · ${formatHumanDuration(totalMs)}` : ''}
+              </span>
+              {canReorder && !reorderMode && (
+                <button
+                  type="button"
+                  id="reorder-chapters-btn"
+                  className="chapters-reorder-btn"
+                  onClick={() => setReorderMode(true)}
+                  aria-label="Reorder chapters"
+                >
+                  <ArrowUpDown size={13} aria-hidden="true" />
+                  Reorder
+                </button>
+              )}
+            </div>
           </div>
 
           {recordings.length === 0 ? (
@@ -469,6 +487,12 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                 </>
               )}
             </div>
+          ) : canReorder && reorderMode ? (
+            <ChapterReorderList
+              recordings={recordings}
+              onCancel={() => setReorderMode(false)}
+              onSaveOrder={onReorderRecordings}
+            />
           ) : (
             <div className="chapters-list">
               {recordings.map((rec, idx) => {

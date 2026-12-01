@@ -67,4 +67,101 @@ test.describe('CUJ-04: Chapter Management — Rename, Reorder, Download Audio & 
       'Ch. 1 — Before Breakfast',
     ]);
   });
+
+  test('reorders multiple chapters smoothly via drag-and-drop Reorder Mode and persists in a single batch', async ({
+    page,
+  }) => {
+    await page.goto('./');
+    await createBook(page, { title: 'Matilda Reorder', author: 'Roald Dahl' });
+
+    // Record 4 chapters cleanly via helpers
+    await recordAndSaveChapter(page, { name: 'Alpha', minDurationSec: 0.4 });
+    await recordAndSaveChapter(page, { name: 'Beta', minDurationSec: 0.4 });
+    await recordAndSaveChapter(page, { name: 'Gamma', minDurationSec: 0.4 });
+    await recordAndSaveChapter(page, { name: 'Delta', minDurationSec: 0.4 });
+
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Alpha',
+      'Beta',
+      'Gamma',
+      'Delta',
+    ]);
+
+    // Enter drag-and-drop Reorder Mode
+    await page.locator('#reorder-chapters-btn').click();
+    await expect(page.getByTestId('chapter-reorder-mode')).toBeVisible();
+
+    const dragRowBeforeRow = async (sourceName: string, targetName: string) => {
+      const sourceHandle = page.getByRole('button', {
+        name: `Drag to reorder ${sourceName}`,
+      });
+      const targetHandle = page.getByRole('button', {
+        name: `Drag to reorder ${targetName}`,
+      });
+      const srcBox = await sourceHandle.boundingBox();
+      const dstBox = await targetHandle.boundingBox();
+      expect(srcBox).not.toBeNull();
+      expect(dstBox).not.toBeNull();
+
+      const startX = srcBox!.x + srcBox!.width / 2;
+      const startY = srcBox!.y + srcBox!.height / 2;
+      const endY = dstBox!.y + 4; // cross well past target row midpoint
+
+      await page.mouse.move(startX, startY);
+      await page.mouse.down();
+      await page.mouse.move(startX, endY, { steps: 14 });
+      await page.mouse.up();
+    };
+
+    // Drag Delta (chapter 4) straight to the top above Alpha in one gesture!
+    await dragRowBeforeRow('Delta', 'Alpha');
+    await expect(page.locator('.reorder-row__title')).toHaveText([
+      'Delta',
+      'Alpha',
+      'Beta',
+      'Gamma',
+    ]);
+
+    // In the same session, drag Gamma (chapter 4) above Beta!
+    await dragRowBeforeRow('Gamma', 'Beta');
+    await expect(page.locator('.reorder-row__title')).toHaveText([
+      'Delta',
+      'Alpha',
+      'Gamma',
+      'Beta',
+    ]);
+
+    // Tap Cancel -> reverts without saving
+    await page.locator('#cancel-chapter-order-btn').click();
+    await expect(page.getByTestId('chapter-reorder-mode')).toBeHidden();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Alpha',
+      'Beta',
+      'Gamma',
+      'Delta',
+    ]);
+
+    // Re-enter Reorder Mode, drag Delta to top + Gamma above Beta, and Save Order!
+    await page.locator('#reorder-chapters-btn').click();
+    await dragRowBeforeRow('Delta', 'Alpha');
+    await dragRowBeforeRow('Gamma', 'Beta');
+    await page.locator('#save-chapter-order-btn').click();
+    await expect(page.getByTestId('chapter-reorder-mode')).toBeHidden();
+
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Delta',
+      'Alpha',
+      'Gamma',
+      'Beta',
+    ]);
+
+    // Survives page reload cleanly
+    await page.reload();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Delta',
+      'Alpha',
+      'Gamma',
+      'Beta',
+    ]);
+  });
 });
