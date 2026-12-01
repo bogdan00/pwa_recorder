@@ -8,6 +8,7 @@ import {
   FolderSync,
   Loader2,
   Plus,
+  Tag,
   Upload,
   X,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ import './ImportAudioSheet.css';
 
 export interface ImportAudioSubmissionItem {
   name: string;
+  notes?: string;
   analysis: ImportedAudioAnalysis;
 }
 
@@ -40,6 +42,7 @@ interface QueuedAudioItem {
   fileSizeBytes: number;
   status: 'analyzing' | 'ready' | 'error';
   name: string;
+  notes: string;
   analysis?: ImportedAudioAnalysis;
   error?: string;
 }
@@ -97,10 +100,14 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sessionRef = useRef(0);
+  const narratorTouchedRef = useRef(false);
+  const userReorderedRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
     sessionRef.current += 1;
+    narratorTouchedRef.current = false;
+    userReorderedRef.current = false;
     setItems([]);
     setNarrator(defaultNarrator);
     setIsDragging(false);
@@ -138,6 +145,7 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
         fileSizeBytes: file.size,
         status: 'analyzing',
         name: '',
+        notes: '',
       };
     });
 
@@ -148,19 +156,52 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
       void inspectFile(file, { fallbackIndex: startOffset + idx })
         .then((analysis) => {
           if (sessionRef.current !== currentSession) return;
-          setItems((prev) =>
-            prev.map((entry) =>
+          if (analysis.suggestedNarrator && !narratorTouchedRef.current) {
+            setNarrator((prev) =>
+              prev.trim() ? prev : analysis.suggestedNarrator ?? prev,
+            );
+          }
+          setItems((prev) => {
+            const updated = prev.map((entry) =>
               entry.key === itemKey
                 ? {
                     ...entry,
-                    status: 'ready',
+                    status: 'ready' as const,
                     name: analysis.suggestedName,
+                    notes: analysis.suggestedNotes ?? '',
                     analysis,
                     error: undefined,
                   }
                 : entry,
-            ),
-          );
+            );
+            // If all queued files have finished inspecting, none were manually
+            // reordered, and multiple ready files carry embedded track numbers,
+            // sort ready items by trackNumber ascending while keeping relative order on ties.
+            const stillAnalyzing = updated.some((e) => e.status === 'analyzing');
+            if (!stillAnalyzing && !userReorderedRef.current) {
+              const readyWithTrack = updated.filter(
+                (e) =>
+                  e.status === 'ready' &&
+                  typeof e.analysis?.trackNumber === 'number',
+              );
+              if (readyWithTrack.length >= 2) {
+                const indexed = updated.map((entry, originalIdx) => ({
+                  entry,
+                  originalIdx,
+                }));
+                indexed.sort((a, b) => {
+                  const ta = a.entry.analysis?.trackNumber;
+                  const tb = b.entry.analysis?.trackNumber;
+                  if (typeof ta === 'number' && typeof tb === 'number' && ta !== tb) {
+                    return ta - tb;
+                  }
+                  return a.originalIdx - b.originalIdx;
+                });
+                return indexed.map((x) => x.entry);
+              }
+            }
+            return updated;
+          });
         })
         .catch((err) => {
           if (sessionRef.current !== currentSession) return;
@@ -217,9 +258,18 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
     );
   };
 
+  const handleEditNotesItem = (key: string, nextNotes: string) => {
+    setItems((prev) =>
+      prev.map((entry) =>
+        entry.key === key ? { ...entry, notes: nextNotes } : entry,
+      ),
+    );
+  };
+
   const handleMoveItem = (index: number, delta: -1 | 1) => {
     const target = index + delta;
     if (target < 0 || target >= items.length) return;
+    userReorderedRef.current = true;
     setItems((prev) => {
       const next = prev.slice();
       const [moved] = next.splice(index, 1);
@@ -263,6 +313,7 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
       await onImport({
         items: readyItems.map((item) => ({
           name: item.name.trim(),
+          notes: item.notes.trim() || undefined,
           analysis: item.analysis,
         })),
         recordedBy: narrator.trim() || undefined,
@@ -547,6 +598,41 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
                               <span>{formatImportedSpec(item.analysis)}</span>
                               <span aria-hidden="true">·</span>
                               <span>{formatBytes(item.analysis.fileSizeBytes)}</span>
+                              {(item.analysis.titleSource ===
+                                'embedded_description' ||
+                                item.analysis.titleSource ===
+                                  'embedded_title') && (
+                                <span
+                                  className="import-item__tag-badge"
+                                  data-testid="import-item-tag-badge"
+                                  title={
+                                    item.analysis.embeddedMetadata
+                                      ?.rawDescription ||
+                                    item.analysis.embeddedMetadata?.title ||
+                                    'Loaded from embedded audio metadata'
+                                  }
+                                >
+                                  <Tag size={11} aria-hidden="true" />
+                                  From audio tag
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {(item.notes ||
+                            item.analysis?.suggestedNotes) && (
+                            <div className="import-item__notes-wrap">
+                              <input
+                                type="text"
+                                className="input import-item__notes-input"
+                                value={item.notes}
+                                onChange={(e) =>
+                                  handleEditNotesItem(item.key, e.target.value)
+                                }
+                                placeholder="Chapter notes (from audio description)"
+                                maxLength={500}
+                                disabled={isSaving}
+                                aria-label={`Notes for ${item.name || item.fileName}`}
+                              />
                             </div>
                           )}
                         </>
@@ -569,7 +655,10 @@ export const ImportAudioSheet: React.FC<ImportAudioSheetProps> = ({
                     type="text"
                     className="input"
                     value={narrator}
-                    onChange={(e) => setNarrator(e.target.value)}
+                    onChange={(e) => {
+                      narratorTouchedRef.current = true;
+                      setNarrator(e.target.value);
+                    }}
                     placeholder="e.g. Mom, Dad, Grandma"
                     maxLength={80}
                     disabled={isSaving}

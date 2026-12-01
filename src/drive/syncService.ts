@@ -49,6 +49,7 @@ import {
   detectImportedAudioFormat,
   inspectImportedAudioFile,
 } from '../audio/audioImporter';
+import { isGenericRecorderTitle } from '../audio/audioMetadata';
 import { normalizeAudioBlobType } from '../player/playbackBlob';
 
 export interface SyncProgressUpdate {
@@ -2544,7 +2545,19 @@ export async function downloadCloudRecording(
           { type: blob.type || rec.mimeType },
         );
         const analysis = await inspectImportedAudioFile(inspectFile);
+        const canHydrateTitle =
+          (analysis.titleSource === 'embedded_description' ||
+            analysis.titleSource === 'embedded_title') &&
+          isGenericRecorderTitle(rec.name) &&
+          analysis.suggestedName.trim().length > 0;
         hydrated = {
+          ...(canHydrateTitle ? { name: analysis.suggestedName } : {}),
+          ...(!rec.notes && analysis.suggestedNotes
+            ? { notes: analysis.suggestedNotes }
+            : {}),
+          ...(!rec.recordedBy && analysis.suggestedNarrator
+            ? { recordedBy: analysis.suggestedNarrator }
+            : {}),
           durationMs: analysis.durationMs,
           sampleRate: analysis.sampleRate || rec.sampleRate,
           channels: analysis.channels,

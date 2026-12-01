@@ -639,8 +639,9 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         id: createId('rec'),
         projectId: project.id,
         name: item.name,
-        notes: '',
-        recordedBy: narratorAttribution,
+        notes: item.notes?.trim() ?? '',
+        recordedBy:
+          narratorAttribution || item.analysis.suggestedNarrator || undefined,
         orderIndex,
         durationMs: item.analysis.durationMs,
         mimeType: item.analysis.mimeType,

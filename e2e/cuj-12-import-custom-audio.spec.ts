@@ -739,4 +739,100 @@ test.describe('CUJ-12: Import Custom Audio Files into a Book', () => {
     ]);
     await expect(page.locator('.rec-card').first()).toContainText('00:03');
   });
+
+  test('loads chapter title, notes, narrator, and chapter ordering from embedded audio description tags when filenames are timestamps', async ({
+    page,
+  }) => {
+    const createTaggedWav = (info: Record<string, string>): Buffer => {
+      const base = createSilentWavBuffer(1.2);
+      const subChunks: Buffer[] = [Buffer.from('INFO', 'ascii')];
+      for (const [id, value] of Object.entries(info)) {
+        const val = Buffer.from(`${value}\0`, 'utf8');
+        const pad = val.length % 2;
+        const chunk = Buffer.alloc(8 + val.length + pad);
+        chunk.write(id, 0, 'ascii');
+        chunk.writeUInt32LE(val.length, 4);
+        val.copy(chunk, 8);
+        subChunks.push(chunk);
+      }
+      const listBody = Buffer.concat(subChunks);
+      const listChunk = Buffer.alloc(8 + listBody.length);
+      listChunk.write('LIST', 0, 'ascii');
+      listChunk.writeUInt32LE(listBody.length, 4);
+      listBody.copy(listChunk, 8);
+
+      const combined = Buffer.concat([base, listChunk]);
+      // Update RIFF chunk total size
+      combined.writeUInt32LE(combined.length - 8, 4);
+      return combined;
+    };
+
+    const ch2Wav = createTaggedWav({
+      INAM: '2026-11-15 15.10.00',
+      ICMT: '2. domnul wormwood\nRecorded on external app',
+      IART: 'Bogdan',
+    });
+    const ch1Wav = createTaggedWav({
+      INAM: '2026-11-15 15.16.03',
+      ICMT: '1. cititoarea',
+      IART: 'Bogdan',
+    });
+
+    await page.goto('./');
+    await createBook(page, { title: 'Matilda External', author: 'Roald Dahl' });
+
+    await page.locator('#import-audio-btn').click();
+    await expect(page.locator('#import-audio-sheet')).toBeVisible();
+
+    // Notice 15.10.00 sorts BEFORE 15.16.03 by filename, but embedded comments say "2." and "1."
+    await page.locator('#import-audio-file-input').setInputFiles([
+      {
+        name: '2026-11-15 15.10.00.wav',
+        mimeType: 'audio/wav',
+        buffer: ch2Wav,
+      },
+      {
+        name: '2026-11-15 15.16.03.wav',
+        mimeType: 'audio/wav',
+        buffer: ch1Wav,
+      },
+    ]);
+
+    const item0 = page.getByTestId('import-item-0');
+    const item1 = page.getByTestId('import-item-1');
+    await expect(item0).toHaveAttribute('data-status', 'ready');
+    await expect(item1).toHaveAttribute('data-status', 'ready');
+
+    // Auto-sorted by embedded track numbers (1 before 2) and named from embedded descriptions!
+    await expect(item0.locator('.import-item__title-input')).toHaveValue(
+      'Cititoarea',
+    );
+    await expect(item1.locator('.import-item__title-input')).toHaveValue(
+      'Domnul wormwood',
+    );
+    await expect(item0.getByTestId('import-item-tag-badge')).toContainText(
+      'From audio tag',
+    );
+    await expect(item1.locator('.import-item__notes-input')).toHaveValue(
+      'Recorded on external app',
+    );
+    await expect(page.locator('#import-narrator-input')).toHaveValue('Bogdan');
+
+    await page.locator('#confirm-import-audio-btn').click();
+    await expect(page.locator('#import-audio-sheet')).toBeHidden();
+
+    // Imported chapters appear in embedded chapter order with clean titles & persisted notes
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Domnul wormwood',
+    ]);
+    await expect(page.locator('.rec-card').nth(0)).toContainText('Bogdan');
+
+    // Reload to verify persistence
+    await page.reload();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Domnul wormwood',
+    ]);
+  });
 });

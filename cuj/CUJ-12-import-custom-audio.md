@@ -17,12 +17,13 @@ A parent or narrator imports previously recorded audio files (such as Voice Memo
    - Open an editable book and tap **Import Audio** (`#import-audio-btn`) in the Chapters section header.
    - **Expected:** Opens the **Import Audio** bottom sheet (`#import-audio-sheet`) pushed onto browser history (ADR-12). Tapping **Cancel**, close (`×`), or navigating browser Back dismisses the sheet cleanly while remaining on the book detail screen.
 
-2. **Select, Inspect, Name & Order Multiple Audio Files**
+2. **Select, Inspect, Read Embedded Metadata, Name & Order Multiple Audio Files**
    - Select multiple audio files via the file picker (`#import-audio-file-input`) or drag-and-drop.
    - **Expected:**
-     - Newly selected batch files are sorted naturally (e.g. `Chapter 2.wav` before `Chapter 10.wav`).
-     - StoryTape inspects each file locally in the browser, deriving a clean default chapter name (stripping extension and leading track numbers like `01 - `), computing duration, sample rate/channels/bitrate/bit depth, and waveform overview peaks without re-encoding or degrading the original audio bytes.
-     - Users can edit each chapter's title inline, adjust optional narrator attribution, reorder queued files (**Move Up** / **Move Down**), remove individual files, or add more files before confirming.
+     - Newly selected batch files are sorted naturally (e.g. `Chapter 2.wav` before `Chapter 10.wav`), or by embedded chapter/track number when filenames are auto-generated timestamps.
+     - StoryTape inspects each file locally in the browser using O(1) header/atom slicing (supporting files up to 500 MB without loading full audio into RAM), reading embedded container metadata (`comment` / `description`, `title`, `artist` narrator, and `track` number across MP4/M4A/M4B `udta`/`meta`/`ilst`, MP3 ID3v2/ID3v1, WAV `LIST INFO`, and Ogg/FLAC Vorbis Comments) as well as duration, sample rate/channels/bitrate/bit depth, and waveform overview peaks without re-encoding or degrading the original audio bytes.
+     - When external recorder apps store a generic timestamp as the filename or `title` (e.g. `2026-11-15 15.16.03`) and save the real chapter name inside `comment`/`description` (e.g. `1. cititoarea`), StoryTape automatically uses the embedded description for the chapter title (`Cititoarea`), extracts any leading chapter number for ordering, preserves extra description text in chapter notes, and pre-fills the optional narrator from embedded `artist` metadata when blank.
+     - Users can edit each chapter's title (and optional notes) inline, adjust optional narrator attribution, reorder queued files (**Move Up** / **Move Down**), remove individual files, or add more files before confirming.
 
 3. **Graceful Rejection of Invalid or Unsupported Files**
    - Select an empty or non-audio file (e.g. `.txt` or corrupted bytes) either alone or alongside valid audio files.

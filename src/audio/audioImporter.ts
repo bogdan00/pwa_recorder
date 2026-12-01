@@ -1,6 +1,12 @@
 import type { AudioExtension, ChannelCountOption } from '../types/models';
 import { blobToArrayBuffer } from '../utils/blob';
 import { isMp4Buffer, repairDoubleWrappedEsdsMp4 } from './aacEsds';
+import {
+  extractAudioMetadataFromBlob,
+  resolveImportedChapterMetadata,
+  type EmbeddedAudioMetadata,
+  type ImportedTitleSource,
+} from './audioMetadata';
 import { decodeWav, isWavBuffer } from './wavEncoder';
 
 export const IMPORT_AUDIO_ACCEPT =
@@ -33,6 +39,11 @@ export interface ImportedAudioAnalysis {
   blob: Blob;
   originalFileName: string;
   suggestedName: string;
+  suggestedNotes?: string;
+  suggestedNarrator?: string;
+  trackNumber?: number;
+  titleSource?: ImportedTitleSource;
+  embeddedMetadata?: EmbeddedAudioMetadata;
   extension: AudioExtension;
   mimeType: string;
   durationMs: number;
@@ -505,8 +516,18 @@ export async function inspectImportedAudioFile(
   }
 
   const normalizedBlob = new Blob([file], { type: detected.mimeType });
-  const suggestedName = deriveChapterNameFromFileName(
+  const derivedFileName = deriveChapterNameFromFileName(
     file.name,
+    options.fallbackIndex ?? 0,
+  );
+  const embeddedMetadata = await extractAudioMetadataFromBlob(
+    file,
+    detected.extension,
+  );
+  const resolvedMeta = resolveImportedChapterMetadata(
+    file.name,
+    derivedFileName,
+    embeddedMetadata,
     options.fallbackIndex ?? 0,
   );
 
@@ -535,7 +556,12 @@ export async function inspectImportedAudioFile(
       file,
       blob: normalizedBlob,
       originalFileName: file.name,
-      suggestedName,
+      suggestedName: resolvedMeta.suggestedName,
+      suggestedNotes: resolvedMeta.suggestedNotes || undefined,
+      suggestedNarrator: resolvedMeta.suggestedNarrator,
+      trackNumber: resolvedMeta.trackNumber,
+      titleSource: resolvedMeta.titleSource,
+      embeddedMetadata: resolvedMeta.embeddedMetadata,
       extension: 'wav',
       mimeType: detected.mimeType,
       durationMs: header.durationMs,
@@ -592,7 +618,12 @@ export async function inspectImportedAudioFile(
     file,
     blob: normalizedBlob,
     originalFileName: file.name,
-    suggestedName,
+    suggestedName: resolvedMeta.suggestedName,
+    suggestedNotes: resolvedMeta.suggestedNotes || undefined,
+    suggestedNarrator: resolvedMeta.suggestedNarrator,
+    trackNumber: resolvedMeta.trackNumber,
+    titleSource: resolvedMeta.titleSource,
+    embeddedMetadata: resolvedMeta.embeddedMetadata,
     extension: detected.extension,
     mimeType: detected.mimeType,
     durationMs,
