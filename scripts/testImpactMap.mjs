@@ -355,6 +355,7 @@ export const JOURNEY_IMPACT_RULES = [
       'src/views/__tests__/SettingsSheet.test.tsx',
       'src/storage/__tests__/settings.test.ts',
       'src/pwa/__tests__/installPrompt.test.ts',
+      'src/pwa/__tests__/updateController.test.ts',
       'src/formal/__tests__/settingsLifecycle.modelCheck.test.ts',
       'src/__tests__/repoInvariants.test.ts',
     ],

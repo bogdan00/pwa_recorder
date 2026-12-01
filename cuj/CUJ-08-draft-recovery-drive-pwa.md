@@ -47,3 +47,13 @@ A parent never loses an in-progress recording if the mobile OS suspends/reloads 
      - Tapping **How to Install** (from the banner or Settings → **App**) opens a 2-step **Install on iPhone / iPad** guide explaining **Share** → **Add to Home Screen**.
    - **Already Installed (`standalone` mode)**:
      - Neither banner appears when running in standalone mode.
+
+6. **Manual & Background PWA App Updates (`Check for Updates` / `Update Now`)**
+   - Open **Studio Settings → App → Storage & App**.
+   - **Expected:**
+     - Alongside the UTC **App Version** (`YYYY_MM_DD_HH_MM`), a **Check for Updates** action allows forcing an immediate service worker update check (`registration.update()`), waiting for any newly discovered service worker to finish installing before reporting status.
+     - If no newer version is deployed, displays an **Up to date** status and toast without reloading or affecting local IndexedDB recordings or drafts.
+     - If a newer version is available (either discovered during the check or already waiting in the background), the action switches to an emphasized **Update Now** button, the Settings **App** tab displays a subtle attention dot, and outside Recording Studio the non-intrusive **"A new version of StoryTape is ready."** toast with **Update** is shown (never interrupting an active recording).
+     - Tapping **Update Now** (or **Update** in the toast) activates the waiting service worker (`SKIP_WAITING`) and reloads StoryTape into the new version without losing IndexedDB books, drafts, or Google Drive sessions.
+     - Returning to the app from the background (`visibilitychange` → `visible`) or regaining connectivity (`online`) silently checks for updates (throttled with a cooldown) without ever forcing a reload mid-recording.
+     - When offline or running without an active service worker registration, tapping **Check for Updates** reports a clear non-destructive message instead of hanging.

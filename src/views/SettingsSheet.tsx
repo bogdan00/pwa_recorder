@@ -16,6 +16,10 @@ import type { GoogleAuthState } from '../drive/googleAuth';
 import type { YotoAuthState } from '../yoto/yotoAuth';
 import { useMicTest } from '../hooks/useMicTest';
 import type { PwaInstallState } from '../pwa/installPrompt';
+import type {
+  CheckForUpdateResult,
+  PwaUpdateState,
+} from '../pwa/updateController';
 import { getLocalMastersSummary } from '../storage/db';
 import { ASR_MODEL_SPECS } from '../ai/asrModelSpecs';
 import {
@@ -47,6 +51,7 @@ interface SettingsSheetProps {
   authState: GoogleAuthState;
   yotoAuthState?: YotoAuthState;
   pwaInstallState?: PwaInstallState;
+  pwaUpdateState?: PwaUpdateState;
   isSyncing: boolean;
   syncStatusMessage: string | null;
   unsharedPersonalBooksCount?: number;
@@ -57,6 +62,8 @@ interface SettingsSheetProps {
   onClose: () => void;
   onUpdateSettings: (next: AppSettings) => void;
   onInstallApp?: () => void;
+  onCheckForPwaUpdate?: () => Promise<CheckForUpdateResult>;
+  onApplyPwaUpdate?: () => void;
   onConnectDrive: () => void;
   onSignOutDrive: () => void;
   onConnectYoto?: () => void;
@@ -92,6 +99,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   authState,
   yotoAuthState,
   pwaInstallState,
+  pwaUpdateState,
   isSyncing,
   syncStatusMessage,
   unsharedPersonalBooksCount = 0,
@@ -102,6 +110,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onClose,
   onUpdateSettings,
   onInstallApp,
+  onCheckForPwaUpdate,
+  onApplyPwaUpdate,
   onConnectDrive,
   onSignOutDrive,
   onConnectYoto,
@@ -329,6 +339,13 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                       aria-hidden="true"
                     />
                   )}
+                  {tab.id === 'app' && pwaUpdateState?.updateReady && (
+                    <span
+                      className="settings-tab__dot settings-tab__dot--attention"
+                      data-testid="settings-tab-app-update-dot"
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
               );
             })}
@@ -445,10 +462,13 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
               <StorageAppSection
                 pwaInstallState={pwaInstallState}
+                pwaUpdateState={pwaUpdateState}
                 storageUsage={storageUsage}
                 localMastersSummary={localMastersSummary}
                 aiModelCached={Boolean(aiCacheSummary?.cached)}
                 onInstallApp={onInstallApp}
+                onCheckForPwaUpdate={onCheckForPwaUpdate}
+                onApplyPwaUpdate={onApplyPwaUpdate}
                 onClearSyncedCache={onClearSyncedCache}
                 onClearLocalMasters={onClearLocalMasters}
                 onLocalMastersCleared={() =>

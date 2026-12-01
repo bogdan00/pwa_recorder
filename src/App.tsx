@@ -85,6 +85,11 @@ import {
   pwaInstallController,
   type PwaInstallState,
 } from './pwa/installPrompt';
+import {
+  pwaUpdateController,
+  type CheckForUpdateResult,
+  type PwaUpdateState,
+} from './pwa/updateController';
 import { LibraryView } from './views/LibraryView';
 import { ProjectDetailView } from './views/ProjectDetailView';
 import { QualityCompareView } from './views/QualityCompareView';
@@ -102,6 +107,7 @@ type ShareTarget =
 
 export interface AppProps {
   onApplyPwaUpdate?: () => void;
+  onCheckForPwaUpdate?: () => Promise<CheckForUpdateResult>;
   pwaUpdateReady?: boolean;
   engineFactory?: (projectId: string) => RecordingEngine;
 }
@@ -113,6 +119,7 @@ interface StoryTapeShellProps extends AppProps {
 
 const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   onApplyPwaUpdate,
+  onCheckForPwaUpdate,
   pwaUpdateReady,
   engineFactory,
   registerProgressHandler,
@@ -263,6 +270,9 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   const [pwaInstallState, setPwaInstallState] = useState<PwaInstallState>(() =>
     pwaInstallController.getState(),
   );
+  const [pwaUpdateState, setPwaUpdateState] = useState<PwaUpdateState>(() =>
+    pwaUpdateController.getState(),
+  );
   const [micTestCapture, setMicTestCapture] =
     useState<CapturedMicTestAudio | null>(null);
 
@@ -284,6 +294,11 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   useEffect(() => {
     setPwaInstallState(pwaInstallController.getState());
     return pwaInstallController.subscribe(setPwaInstallState);
+  }, []);
+
+  useEffect(() => {
+    setPwaUpdateState(pwaUpdateController.getState());
+    return pwaUpdateController.subscribe(setPwaUpdateState);
   }, []);
 
   const handleUpdateSettings = useCallback((next: AppSettings) => {
@@ -872,6 +887,28 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     route.view === 'compare' ||
     route.view === 'mic-compare';
 
+  const effectivePwaUpdateState: PwaUpdateState =
+    pwaUpdateReady !== undefined
+      ? {
+          ...pwaUpdateState,
+          updateReady: pwaUpdateReady,
+          status: pwaUpdateReady ? 'update_ready' : pwaUpdateState.status,
+        }
+      : pwaUpdateState;
+
+  const handleCheckForPwaUpdate = useCallback(() => {
+    if (onCheckForPwaUpdate) return onCheckForPwaUpdate();
+    return pwaUpdateController.checkForUpdates();
+  }, [onCheckForPwaUpdate]);
+
+  const handleApplyPwaUpdate = useCallback(() => {
+    if (onApplyPwaUpdate) {
+      onApplyPwaUpdate();
+      return;
+    }
+    void pwaUpdateController.applyUpdate();
+  }, [onApplyPwaUpdate]);
+
   const hasMiniPlayer =
     !hideMiniPlayer &&
     Boolean(player.project && player.currentRecording && !player.isExpanded);
@@ -880,15 +917,16 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     <>
       {/* Non-intrusive Toast stack + PWA Update notification (never shown mid-recording) */}
       <div className="toast-stack" aria-live="polite">
-        {pwaUpdateReady && route.view !== 'record' && onApplyPwaUpdate && (
-          <div className="toast">
+        {effectivePwaUpdateState.updateReady && route.view !== 'record' && (
+          <div className="toast" data-testid="pwa-update-toast">
             <span>A new version of StoryTape is ready.</span>
             <button
               type="button"
               className="toast-action"
-              onClick={onApplyPwaUpdate}
+              onClick={handleApplyPwaUpdate}
+              disabled={effectivePwaUpdateState.isApplying}
             >
-              Update
+              {effectivePwaUpdateState.isApplying ? 'Updating…' : 'Update'}
             </button>
           </div>
         )}
@@ -1320,6 +1358,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         authState={drive.authState}
         yotoAuthState={yotoAuthState}
         pwaInstallState={pwaInstallState}
+        pwaUpdateState={effectivePwaUpdateState}
         isSyncing={drive.isSyncing}
         syncStatusMessage={drive.syncStatusMessage}
         unsharedPersonalBooksCount={
@@ -1336,6 +1375,8 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         onClose={() => closeOverlay('settings')}
         onUpdateSettings={handleUpdateSettings}
         onInstallApp={handleInstallApp}
+        onCheckForPwaUpdate={handleCheckForPwaUpdate}
+        onApplyPwaUpdate={handleApplyPwaUpdate}
         onConnectDrive={() => drive.handleConnectDrive()}
         onSignOutDrive={() => {
           googleAuth.signOut();

@@ -29,6 +29,17 @@ function renderSettingsSheet(options?: {
   format?: 'auto' | 'm4a' | 'wav';
   onOpenThemeSwitcher?: () => void;
   onUpdateSettings?: ReturnType<typeof vi.fn>;
+  pwaUpdateState?: {
+    status: 'idle' | 'checking' | 'update_ready' | 'up_to_date' | 'applying' | 'error';
+    updateReady: boolean;
+    isChecking: boolean;
+    isApplying: boolean;
+    lastCheckedAt: number | null;
+    error: string | null;
+  };
+  onCheckForPwaUpdate?: ReturnType<typeof vi.fn>;
+  onApplyPwaUpdate?: ReturnType<typeof vi.fn>;
+  onToast?: ReturnType<typeof vi.fn>;
 }) {
   const base = getDefaultSettings();
   const settings = options?.format
@@ -39,10 +50,21 @@ function renderSettingsSheet(options?: {
     : base;
   const onUpdateSettings = options?.onUpdateSettings ?? vi.fn();
   const onOpenThemeSwitcher = options?.onOpenThemeSwitcher ?? vi.fn();
+  const onCheckForPwaUpdate =
+    options?.onCheckForPwaUpdate ??
+    vi.fn().mockResolvedValue({
+      outcome: 'up_to_date',
+      message: 'StoryTape is up to date.',
+    });
+  const onApplyPwaUpdate = options?.onApplyPwaUpdate ?? vi.fn();
+  const onToast = options?.onToast ?? vi.fn();
 
   return {
     onUpdateSettings,
     onOpenThemeSwitcher,
+    onCheckForPwaUpdate,
+    onApplyPwaUpdate,
+    onToast,
     ...render(
       <ConfirmProvider>
         <SettingsSheet
@@ -71,12 +93,15 @@ function renderSettingsSheet(options?: {
             showBanner: false,
             canInstallFromSettings: true,
           }}
+          pwaUpdateState={options?.pwaUpdateState}
           isSyncing={false}
           syncStatusMessage={null}
           onOpenThemeSwitcher={onOpenThemeSwitcher}
           onClose={vi.fn()}
           onUpdateSettings={onUpdateSettings}
           onInstallApp={vi.fn()}
+          onCheckForPwaUpdate={onCheckForPwaUpdate}
+          onApplyPwaUpdate={onApplyPwaUpdate}
           onConnectDrive={vi.fn()}
           onSignOutDrive={vi.fn()}
           onSyncAll={vi.fn()}
@@ -89,7 +114,7 @@ function renderSettingsSheet(options?: {
           onClearLocalMasters={vi
             .fn()
             .mockResolvedValue({ count: 0, freedBytes: 0 })}
-          onToast={vi.fn()}
+          onToast={onToast}
         />
       </ConfirmProvider>,
     ),
@@ -241,5 +266,68 @@ describe('SettingsSheet reorganization', () => {
     expect(onUpdateSettings).toHaveBeenCalledWith(
       expect.objectContaining({ autoChapterTitle: 'off' }),
     );
+  });
+
+  it('renders Check for Updates next to App Version and surfaces Update Now + App tab dot when ready', async () => {
+    const user = userEvent.setup();
+    const onCheckForPwaUpdate = vi.fn().mockResolvedValue({
+      outcome: 'up_to_date',
+      message: 'StoryTape is up to date.',
+    });
+    const onToast = vi.fn();
+
+    const first = renderSettingsSheet({
+      initialTab: 'app',
+      pwaUpdateState: {
+        status: 'up_to_date',
+        updateReady: false,
+        isChecking: false,
+        isApplying: false,
+        lastCheckedAt: 1_700_000_000_000,
+        error: null,
+      },
+      onCheckForPwaUpdate,
+      onToast,
+    });
+
+    const checkBtn = screen.getByTestId('settings-check-update-btn');
+    expect(checkBtn).toHaveTextContent('Check for Updates');
+    expect(
+      screen.queryByTestId('settings-tab-app-update-dot'),
+    ).not.toBeInTheDocument();
+
+    await user.click(checkBtn);
+    expect(onCheckForPwaUpdate).toHaveBeenCalledTimes(1);
+    expect(onToast).toHaveBeenCalledWith('StoryTape is up to date.');
+    expect(screen.getByTestId('settings-update-status')).toHaveTextContent(
+      /latest version/i,
+    );
+
+    first.unmount();
+
+    // When an update is ready, App tab shows attention dot and action flips to Update Now
+    const onApplyPwaUpdate = vi.fn();
+    renderSettingsSheet({
+      initialTab: 'app',
+      pwaUpdateState: {
+        status: 'update_ready',
+        updateReady: true,
+        isChecking: false,
+        isApplying: false,
+        lastCheckedAt: 1_700_000_000_000,
+        error: null,
+      },
+      onApplyPwaUpdate,
+    });
+
+    expect(screen.getByTestId('settings-tab-app-update-dot')).toBeInTheDocument();
+    const applyBtn = screen.getByTestId('settings-apply-update-btn');
+    expect(applyBtn).toHaveTextContent('Update Now');
+    expect(screen.getByTestId('settings-update-status')).toHaveTextContent(
+      /New version ready/i,
+    );
+
+    await user.click(applyBtn);
+    expect(onApplyPwaUpdate).toHaveBeenCalledTimes(1);
   });
 });

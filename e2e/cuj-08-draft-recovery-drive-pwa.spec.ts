@@ -863,4 +863,151 @@ test.describe('CUJ-08: Draft Recovery, Google Drive Two-Way Sync & Subpath PWA I
     await page.getByTestId('settings-tab-app').click();
     await expect(page.getByTestId('settings-install-card')).toContainText('Installed');
   });
+
+  test('checks for PWA updates on demand in Settings -> App, transitions to Update Now, and activates waiting worker via SKIP_WAITING', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      type SwListener = (ev: Event) => void;
+      const containerListeners = new Set<SwListener>();
+      const state = {
+        updateCalls: 0,
+        shouldFindUpdate: false,
+        skipWaitingMessages: 0,
+      };
+      (window as unknown as { __pwaUpdateMock: typeof state }).__pwaUpdateMock =
+        state;
+
+      const makeWorker = (initialState: ServiceWorkerState) => {
+        const listeners = new Set<SwListener>();
+        const worker = {
+          state: initialState,
+          scriptURL: '/pwa_recorder/sw.js',
+          postMessage(msg: { type?: string }) {
+            if (msg?.type === 'SKIP_WAITING') {
+              state.skipWaitingMessages += 1;
+              // Do not call window.location.reload() during test assertion;
+              // verify the SKIP_WAITING handoff cleanly without wiping test state.
+            }
+          },
+          addEventListener(type: string, fn: SwListener) {
+            if (type === 'statechange') listeners.add(fn);
+          },
+          removeEventListener(type: string, fn: SwListener) {
+            if (type === 'statechange') listeners.delete(fn);
+          },
+          setState(next: ServiceWorkerState) {
+            worker.state = next;
+            for (const fn of Array.from(listeners)) {
+              fn(new Event('statechange'));
+            }
+          },
+        };
+        return worker;
+      };
+
+      const mockReg: {
+        scope: string;
+        active: ReturnType<typeof makeWorker>;
+        waiting: ReturnType<typeof makeWorker> | null;
+        installing: ReturnType<typeof makeWorker> | null;
+        update: () => Promise<void>;
+        addEventListener: () => void;
+        removeEventListener: () => void;
+      } = {
+        scope: '/pwa_recorder/',
+        active: makeWorker('activated'),
+        waiting: null,
+        installing: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        async update() {
+          state.updateCalls += 1;
+          if (!state.shouldFindUpdate) return;
+          const nextWorker = makeWorker('installing');
+          mockReg.installing = nextWorker;
+          queueMicrotask(() => {
+            mockReg.installing = null;
+            mockReg.waiting = nextWorker;
+            nextWorker.setState('installed');
+          });
+        },
+      };
+
+      const swContainer = {
+        controller: mockReg.active,
+        ready: Promise.resolve(mockReg),
+        register: async () => mockReg,
+        getRegistration: async () => mockReg,
+        getRegistrations: async () => [mockReg],
+        addEventListener(type: string, fn: SwListener) {
+          if (type === 'controllerchange') containerListeners.add(fn);
+        },
+        removeEventListener(type: string, fn: SwListener) {
+          if (type === 'controllerchange') containerListeners.delete(fn);
+        },
+      };
+
+      Object.defineProperty(window.navigator, 'serviceWorker', {
+        configurable: true,
+        get: () => swContainer,
+      });
+    });
+
+    await page.goto('./');
+    await expect(page.getByRole('heading', { name: 'StoryTape' })).toBeVisible();
+
+    // Open Settings -> App and verify Check for Updates reports up-to-date when no new deploy exists
+    await page.locator('#open-settings-btn').click();
+    await page.getByTestId('settings-tab-app').click();
+
+    const checkBtn = page.getByTestId('settings-check-update-btn');
+    await expect(checkBtn).toBeVisible();
+    await expect(checkBtn).toHaveText(/Check for Updates/);
+    await checkBtn.click();
+
+    await expect(page.getByTestId('settings-update-status')).toHaveText(
+      /latest version/i,
+    );
+    await expect(page.getByText('StoryTape is up to date.')).toBeVisible();
+
+    // Simulate a newly deployed Service Worker becoming available on next check
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __pwaUpdateMock: { shouldFindUpdate: boolean };
+        }
+      ).__pwaUpdateMock.shouldFindUpdate = true;
+    });
+
+    await checkBtn.click();
+
+    // Settings flips to Update Now, App tab shows attention dot, and global update toast appears
+    const applyBtn = page.getByTestId('settings-apply-update-btn');
+    await expect(applyBtn).toBeVisible();
+    await expect(applyBtn).toHaveText(/Update Now/);
+    await expect(page.getByTestId('settings-tab-app-update-dot')).toBeVisible();
+    await expect(page.getByTestId('settings-update-status')).toHaveText(
+      /New version ready/i,
+    );
+    await expect(page.getByTestId('pwa-update-toast')).toBeVisible();
+
+    // Tapping Update Now posts SKIP_WAITING to the waiting service worker
+    await applyBtn.click();
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __pwaUpdateMock: { skipWaitingMessages: number };
+              }
+            ).__pwaUpdateMock.skipWaitingMessages,
+        ),
+      )
+      .toBe(1);
+    await expect(page.getByTestId('settings-update-status')).toHaveText(
+      /Installing update/i,
+    );
+  });
 });

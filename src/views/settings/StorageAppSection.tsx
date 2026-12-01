@@ -1,6 +1,17 @@
-import React from 'react';
-import { Check, Download, HardDrive, Smartphone } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  Check,
+  Download,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  Smartphone,
+} from 'lucide-react';
 import type { PwaInstallState } from '../../pwa/installPrompt';
+import type {
+  CheckForUpdateResult,
+  PwaUpdateState,
+} from '../../pwa/updateController';
 import { useConfirm } from '../../components/ConfirmDialogContext';
 import { FieldHeaderWithHelp } from '../../components/InfoTip';
 import { APP_VERSION } from '../../utils/appVersion';
@@ -9,10 +20,13 @@ import { SETTINGS_HELP } from './settingsHelpContent';
 
 export interface StorageAppSectionProps {
   pwaInstallState?: PwaInstallState;
+  pwaUpdateState?: PwaUpdateState;
   storageUsage: { usage: number; quota: number } | null;
   localMastersSummary: { count: number; totalBytes: number };
   aiModelCached?: boolean;
   onInstallApp?: () => void;
+  onCheckForPwaUpdate?: () => Promise<CheckForUpdateResult>;
+  onApplyPwaUpdate?: () => void;
   onClearSyncedCache: () => Promise<number>;
   onClearLocalMasters?: () => Promise<{ count: number; freedBytes: number }>;
   onLocalMastersCleared: () => void;
@@ -23,10 +37,13 @@ export interface StorageAppSectionProps {
 
 export const StorageAppSection: React.FC<StorageAppSectionProps> = ({
   pwaInstallState,
+  pwaUpdateState,
   storageUsage,
   localMastersSummary,
   aiModelCached = false,
   onInstallApp,
+  onCheckForPwaUpdate,
+  onApplyPwaUpdate,
   onClearSyncedCache,
   onClearLocalMasters,
   onLocalMastersCleared,
@@ -35,6 +52,39 @@ export const StorageAppSection: React.FC<StorageAppSectionProps> = ({
   onToast,
 }) => {
   const confirm = useConfirm();
+  const [localCheckNote, setLocalCheckNote] = useState<string | null>(null);
+
+  const handleCheckForUpdate = async () => {
+    if (!onCheckForPwaUpdate) return;
+    setLocalCheckNote(null);
+    const result = await onCheckForPwaUpdate();
+    if (result.outcome === 'unsupported') {
+      setLocalCheckNote(result.message);
+    }
+    if (result.outcome !== 'update_ready') {
+      onToast(result.message);
+    }
+  };
+
+  let updateStatusLine: string | null = null;
+  let updateStatusTone: 'ready' | 'ok' | 'error' | null = null;
+  if (pwaUpdateState?.isApplying) {
+    updateStatusLine = 'Installing update and reloading…';
+    updateStatusTone = 'ready';
+  } else if (pwaUpdateState?.updateReady) {
+    updateStatusLine = 'New version ready — tap Update Now to reload.';
+    updateStatusTone = 'ready';
+  } else if (pwaUpdateState?.isChecking) {
+    updateStatusLine = 'Checking for a newer deploy…';
+  } else if (pwaUpdateState?.status === 'up_to_date') {
+    updateStatusLine = 'You are running the latest version.';
+    updateStatusTone = 'ok';
+  } else if (pwaUpdateState?.status === 'error' && pwaUpdateState.error) {
+    updateStatusLine = pwaUpdateState.error;
+    updateStatusTone = 'error';
+  } else if (localCheckNote) {
+    updateStatusLine = localCheckNote;
+  }
 
   return (
     <section className="settings-section" aria-label="Storage and App Info">
@@ -213,14 +263,66 @@ export const StorageAppSection: React.FC<StorageAppSectionProps> = ({
           </div>
         )}
 
-      <div className="settings-version-row">
-        <span>App Version</span>
-        <span
-          className="font-mono settings-version-row__value"
-          data-testid="app-version-value"
-        >
-          {APP_VERSION}
-        </span>
+      <div
+        className="settings-version-block"
+        data-testid="settings-app-update-card"
+      >
+        <div className="settings-version-row">
+          <div className="settings-version-row__meta">
+            <span>App Version</span>
+            <span
+              className="font-mono settings-version-row__value"
+              data-testid="app-version-value"
+            >
+              {APP_VERSION}
+            </span>
+          </div>
+          {pwaUpdateState?.updateReady ? (
+            <button
+              type="button"
+              className="btn btn-amber btn-sm"
+              id="settings-apply-update-btn"
+              data-testid="settings-apply-update-btn"
+              disabled={pwaUpdateState.isApplying}
+              onClick={() => onApplyPwaUpdate?.()}
+            >
+              {pwaUpdateState.isApplying ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <RefreshCw size={14} />
+              )}
+              {pwaUpdateState.isApplying ? 'Updating…' : 'Update Now'}
+            </button>
+          ) : (
+            onCheckForPwaUpdate && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                id="settings-check-update-btn"
+                data-testid="settings-check-update-btn"
+                disabled={Boolean(pwaUpdateState?.isChecking)}
+                onClick={() => void handleCheckForUpdate()}
+              >
+                {pwaUpdateState?.isChecking ? (
+                  <Loader2 size={14} className="spin" />
+                ) : (
+                  <RefreshCw size={14} />
+                )}
+                {pwaUpdateState?.isChecking
+                  ? 'Checking…'
+                  : 'Check for Updates'}
+              </button>
+            )
+          )}
+        </div>
+        {updateStatusLine && (
+          <span
+            className={`settings-version-status ${updateStatusTone ? `settings-version-status--${updateStatusTone}` : ''}`}
+            data-testid="settings-update-status"
+          >
+            {updateStatusLine}
+          </span>
+        )}
       </div>
     </section>
   );
