@@ -2233,6 +2233,658 @@ describe('Google Drive client & two-way syncService', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('resolves embedded MP4 metadata via HTTP Range, inserts at 1-based track slot, and deduplicates by md5Checksum and title+size during rescanBookDriveFolder', async () => {
+    const encodeAscii = (s: string): Uint8Array => {
+      const out = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i += 1) out[i] = s.charCodeAt(i) & 0xff;
+      return out;
+    };
+    const concatBytes = (parts: Uint8Array[]): Uint8Array => {
+      const total = parts.reduce((sum, p) => sum + p.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+    const makeBox = (type: string, payload: Uint8Array): Uint8Array => {
+      const buf = new Uint8Array(8 + payload.length);
+      new DataView(buf.buffer).setUint32(0, buf.length, false);
+      buf.set(encodeAscii(type), 4);
+      buf.set(payload, 8);
+      return buf;
+    };
+    const makeDataAtom = (text: string): Uint8Array => {
+      const textBytes = new TextEncoder().encode(text);
+      const payload = new Uint8Array(8 + textBytes.length);
+      new DataView(payload.buffer).setUint32(0, 1, false);
+      payload.set(textBytes, 8);
+      return makeBox('data', payload);
+    };
+    const buildM4a = (opts: {
+      title: string;
+      comment: string;
+      artist: string;
+      mdatBytes: number;
+    }): Uint8Array => {
+      const ftyp = makeBox('ftyp', encodeAscii('mp42\x00\x00\x00\x00isommp42'));
+      const mdat = makeBox('mdat', new Uint8Array(opts.mdatBytes));
+      const ilst = makeBox(
+        'ilst',
+        concatBytes([
+          makeBox('\xA9ART', makeDataAtom(opts.artist)),
+          makeBox('\xA9nam', makeDataAtom(opts.title)),
+          makeBox('\xA9cmt', makeDataAtom(opts.comment)),
+        ]),
+      );
+      const meta = makeBox(
+        'meta',
+        concatBytes([new Uint8Array(4), makeBox('hdlr', new Uint8Array(26)), ilst]),
+      );
+      const moov = makeBox(
+        'moov',
+        concatBytes([
+          makeBox('mvhd', new Uint8Array(100)),
+          makeBox('trak', new Uint8Array(256)),
+          makeBox('udta', meta),
+        ]),
+      );
+      return concatBytes([ftyp, mdat, moov]);
+    };
+
+    const ch2Bytes = buildM4a({
+      title: '2026-11-15 15.30.08',
+      comment: '2. domnul wormud cel mai grozav vânzător de mașini',
+      artist: 'Bogdan',
+      mdatBytes: 64 * 1024,
+    });
+    const ch3Bytes = buildM4a({
+      title: '2026-11-15 21.34.10',
+      comment: '3. pălăria și lipiciul',
+      artist: 'Bogdan',
+      mdatBytes: 256 * 1024,
+    });
+
+    const book: BookProject = {
+      id: 'book-matilda-rescan',
+      title: 'Matilda',
+      author: 'Roald Dahl',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'matilda-folder',
+      driveMetadataFileId: 'matilda-meta',
+      accessRole: 'owner',
+      syncStatus: 'synced',
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    const rec1: Recording = {
+      id: 'rec-m-1',
+      projectId: book.id,
+      name: 'Cititoarea',
+      notes: '',
+      recordedBy: 'Bogdan',
+      orderIndex: 0,
+      durationMs: 12000,
+      mimeType: 'audio/mp4',
+      extension: 'm4a',
+      sampleRate: 44100,
+      channels: 1,
+      fileSizeBytes: 50000,
+      peaks: [0.3],
+      driveFileId: 'drive-ch1',
+      driveFileName: '01 - Cititoarea.m4a',
+      syncStatus: 'synced',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const rec2: Recording = {
+      id: 'rec-m-2',
+      projectId: book.id,
+      name: 'Domnul wormud cel mai grozav vânzător de mașini',
+      notes: '',
+      recordedBy: 'Bogdan',
+      orderIndex: 1,
+      durationMs: 10000,
+      mimeType: 'audio/mp4',
+      extension: 'm4a',
+      sampleRate: 44100,
+      channels: 1,
+      fileSizeBytes: ch2Bytes.byteLength,
+      peaks: [0.4],
+      driveFileId: 'drive-ch2-ui',
+      driveFileName: '02 - Domnul wormud cel mai grozav vânzător de mașini.m4a',
+      syncStatus: 'synced',
+      createdAt: 1100,
+      updatedAt: 1100,
+    };
+    const recLav: Recording = {
+      id: 'rec-m-lav',
+      projectId: book.id,
+      name: 'Lavender',
+      notes: '',
+      recordedBy: 'Bogdan',
+      orderIndex: 2,
+      durationMs: 8000,
+      mimeType: 'audio/mp4',
+      extension: 'm4a',
+      sampleRate: 44100,
+      channels: 1,
+      fileSizeBytes: 30000,
+      peaks: [0.2],
+      driveFileId: 'drive-lav',
+      driveFileName: '03 - Lavender.m4a',
+      syncStatus: 'synced',
+      createdAt: 1200,
+      updatedAt: 1200,
+    };
+
+    await putProject(book);
+    await putRecording(rec1, new Blob([new Uint8Array([1])], { type: 'audio/mp4' }));
+    await putRecording(rec2, new Blob([ch2Bytes.buffer as ArrayBuffer], { type: 'audio/mp4' }));
+    await putRecording(recLav, new Blob([new Uint8Array([3])], { type: 'audio/mp4' }));
+
+    const manifest: DriveProjectMetadataFile = {
+      schemaVersion: 1,
+      id: book.id,
+      title: book.title,
+      author: book.author,
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: book.coverColor,
+      createdAt: 1000,
+      updatedAt: 2000,
+      recordings: [rec1, rec2, recLav].map((r) => ({
+        id: r.id,
+        name: r.name,
+        notes: r.notes,
+        recordedBy: r.recordedBy,
+        orderIndex: r.orderIndex,
+        durationMs: r.durationMs,
+        mimeType: r.mimeType,
+        extension: r.extension,
+        sampleRate: r.sampleRate,
+        channels: r.channels,
+        fileSizeBytes: r.fileSizeBytes,
+        peaks: r.peaks,
+        driveFileId: r.driveFileId,
+        driveFileName: r.driveFileName!,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      })),
+    };
+
+    const rangeRequestsByFile = new Map<string, number>();
+    let pushedManifest: DriveProjectMetadataFile | null = null;
+
+    const serveRange = (
+      fileId: string,
+      bytes: Uint8Array,
+      headers: HeadersInit | undefined,
+    ): Response => {
+      rangeRequestsByFile.set(
+        fileId,
+        (rangeRequestsByFile.get(fileId) ?? 0) + 1,
+      );
+      const rangeHeader =
+        headers instanceof Headers
+          ? headers.get('Range')
+          : Array.isArray(headers)
+            ? headers.find(([k]) => k.toLowerCase() === 'range')?.[1]
+            : (headers as Record<string, string> | undefined)?.Range;
+      const m = rangeHeader?.match(/bytes=(\d+)-(\d+)/);
+      if (m) {
+        const start = Number(m[1]);
+        const end = Math.min(bytes.byteLength - 1, Number(m[2]));
+        const slice = bytes.slice(start, end + 1);
+        return new Response(slice.buffer as ArrayBuffer, {
+          status: 206,
+          headers: {
+            'Content-Type': 'audio/mp4',
+            'Content-Range': `bytes ${start}-${end}/${bytes.byteLength}`,
+          },
+        });
+      }
+      return new Response(bytes.buffer as ArrayBuffer, { status: 200 });
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/rescan-root?fields=')) {
+        return jsonResponse({
+          id: 'rescan-root',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files/matilda-folder?fields=')) {
+        return jsonResponse({
+          id: 'matilda-folder',
+          name: 'Matilda',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('matilda-folder') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'matilda-meta', name: 'project.json', mimeType: 'application/json' },
+            { id: 'drive-ch1', name: '01 - Cititoarea.m4a', mimeType: 'audio/mp4', size: '50000', md5Checksum: 'md5-ch1' },
+            { id: 'drive-ch2-ui', name: '02 - Domnul wormud cel mai grozav vânzător de mașini.m4a', mimeType: 'audio/mp4', size: String(ch2Bytes.byteLength), md5Checksum: 'md5-ch2' },
+            { id: 'drive-lav', name: '03 - Lavender.m4a', mimeType: 'audio/mp4', size: '30000', md5Checksum: 'md5-lav' },
+            // Exact MD5 duplicate dropped under raw Android timestamp filename:
+            { id: 'drive-ch2-raw-md5', name: '2026-11-15 15.30.08.m4a', mimeType: 'audio/mp4', size: String(ch2Bytes.byteLength), md5Checksum: 'md5-ch2' },
+            // Duplicate WITHOUT md5Checksum (must still be deduplicated by resolved title + byte size):
+            { id: 'drive-ch2-raw-nomd5', name: '2026-11-15 15.30.09.m4a', mimeType: 'audio/mp4', size: String(ch2Bytes.byteLength) },
+            // Genuine new chapter #3 dropped under raw timestamp filename:
+            { id: 'drive-ch3-raw', name: '2026-11-15 21.34.10.m4a', mimeType: 'audio/mp4', size: String(ch3Bytes.byteLength), md5Checksum: 'md5-ch3' },
+          ],
+        });
+      }
+      if (url.includes('/files/matilda-meta?alt=media')) {
+        return jsonResponse(manifest);
+      }
+      if (url.includes('/files/drive-ch2-raw-nomd5?alt=media')) {
+        return serveRange('drive-ch2-raw-nomd5', ch2Bytes, init?.headers);
+      }
+      if (url.includes('/files/drive-ch3-raw?alt=media')) {
+        return serveRange('drive-ch3-raw', ch3Bytes, init?.headers);
+      }
+      if (url.includes('uploadType=multipart')) {
+        pushedManifest = extractMultipartJsonPayload<DriveProjectMetadataFile>(
+          String(init?.body || ''),
+        );
+        return jsonResponse({
+          id: 'matilda-meta',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const client = new DriveClient('test-token');
+    const settings = {
+      ...getDefaultSettings(),
+      driveRootFolderId: 'rescan-root',
+    };
+
+    const res = await rescanBookDriveFolder(book.id, settings, undefined, client);
+    expect(res.addedChapters).toBe(1);
+    expect(res.removedOrphans).toBe(0);
+
+    // MD5 duplicate was skipped with ZERO Range requests!
+    expect(rangeRequestsByFile.get('drive-ch2-raw-md5')).toBeUndefined();
+    // New 256 KB chapter was inspected in <= 2 tiny Range requests!
+    expect(rangeRequestsByFile.get('drive-ch3-raw') ?? 99).toBeLessThanOrEqual(2);
+
+    // Chapter #3 resolved from embedded comment and inserted at slot #3 (before Lavender)!
+    const recs = await listProjectRecordings(book.id);
+    expect(recs.map((r) => r.name)).toEqual([
+      'Cititoarea',
+      'Domnul wormud cel mai grozav vânzător de mașini',
+      'Pălăria și lipiciul',
+      'Lavender',
+    ]);
+    expect(recs.map((r) => r.orderIndex)).toEqual([0, 1, 2, 3]);
+    expect(recs[2].recordedBy).toBe('Bogdan');
+    expect(recs[2].driveFileId).toBe('drive-ch3-raw');
+    expect(pushedManifest).not.toBeNull();
+    expect(
+      (pushedManifest as DriveProjectMetadataFile | null)?.recordings.map(
+        (r) => r.name,
+      ),
+    ).toEqual([
+      'Cititoarea',
+      'Domnul wormud cel mai grozav vânzător de mașini',
+      'Pălăria și lipiciul',
+      'Lavender',
+    ]);
+  });
+
+  it('self-heals already-rescanned cloud_only duplicate and generic-named chapters idempotently on Rescan', async () => {
+    const encodeAscii = (s: string): Uint8Array => {
+      const out = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i += 1) out[i] = s.charCodeAt(i) & 0xff;
+      return out;
+    };
+    const concatBytes = (parts: Uint8Array[]): Uint8Array => {
+      const total = parts.reduce((sum, p) => sum + p.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+    const makeBox = (type: string, payload: Uint8Array): Uint8Array => {
+      const buf = new Uint8Array(8 + payload.length);
+      new DataView(buf.buffer).setUint32(0, buf.length, false);
+      buf.set(encodeAscii(type), 4);
+      buf.set(payload, 8);
+      return buf;
+    };
+    const makeDataAtom = (text: string): Uint8Array => {
+      const textBytes = new TextEncoder().encode(text);
+      const payload = new Uint8Array(8 + textBytes.length);
+      new DataView(payload.buffer).setUint32(0, 1, false);
+      payload.set(textBytes, 8);
+      return makeBox('data', payload);
+    };
+    const buildM4a = (comment: string, title: string, artist: string): Uint8Array => {
+      const ftyp = makeBox('ftyp', encodeAscii('mp42\x00\x00\x00\x00isommp42'));
+      const mdat = makeBox('mdat', new Uint8Array(128 * 1024));
+      const ilst = makeBox(
+        'ilst',
+        concatBytes([
+          makeBox('\xA9ART', makeDataAtom(artist)),
+          makeBox('\xA9nam', makeDataAtom(title)),
+          makeBox('\xA9cmt', makeDataAtom(comment)),
+        ]),
+      );
+      const meta = makeBox(
+        'meta',
+        concatBytes([new Uint8Array(4), makeBox('hdlr', new Uint8Array(26)), ilst]),
+      );
+      const moov = makeBox(
+        'moov',
+        concatBytes([
+          makeBox('mvhd', new Uint8Array(100)),
+          makeBox('udta', meta),
+        ]),
+      );
+      return concatBytes([ftyp, mdat, moov]);
+    };
+
+    const ch3Bytes = buildM4a(
+      '3. pălăria și lipiciul',
+      '2026-11-15 21.34.10',
+      'Bogdan',
+    );
+
+    const book: BookProject = {
+      id: 'book-matilda-heal',
+      title: 'Matilda',
+      author: 'Roald Dahl',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'matilda-heal-folder',
+      driveMetadataFileId: 'matilda-heal-meta',
+      accessRole: 'owner',
+      syncStatus: 'synced',
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    const initialRecs: Recording[] = [
+      {
+        id: 'rec-h-1',
+        projectId: book.id,
+        name: 'Cititoarea',
+        notes: '',
+        recordedBy: 'Bogdan',
+        orderIndex: 0,
+        durationMs: 12000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 44100,
+        channels: 1,
+        fileSizeBytes: 50000,
+        peaks: [0.3],
+        driveFileId: 'drive-h-ch1',
+        driveFileName: '01 - Cititoarea.m4a',
+        syncStatus: 'synced',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: 'rec-h-2',
+        projectId: book.id,
+        name: 'Domnul wormud cel mai grozav vânzător de mașini',
+        notes: '',
+        recordedBy: 'Bogdan',
+        orderIndex: 1,
+        durationMs: 10000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 44100,
+        channels: 1,
+        fileSizeBytes: 17479833,
+        peaks: [0.4],
+        driveFileId: 'drive-h-ch2-ui',
+        driveFileName: '02 - Domnul wormud cel mai grozav vânzător de mașini.m4a',
+        syncStatus: 'synced',
+        createdAt: 1100,
+        updatedAt: 1100,
+      },
+      {
+        id: 'rec-h-lav',
+        projectId: book.id,
+        name: 'Lavender',
+        notes: '',
+        recordedBy: 'Bogdan',
+        orderIndex: 2,
+        durationMs: 8000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 44100,
+        channels: 1,
+        fileSizeBytes: 30000,
+        peaks: [0.2],
+        driveFileId: 'drive-h-lav',
+        driveFileName: '03 - Lavender.m4a',
+        syncStatus: 'synced',
+        createdAt: 1200,
+        updatedAt: 1200,
+      },
+      // Already-rescanned cloud_only duplicate of Chapter 2:
+      {
+        id: 'rec-h-dup',
+        projectId: book.id,
+        name: '2026-11-15 15.30.08',
+        notes: '',
+        recordedBy: 'Bogdan',
+        orderIndex: 3,
+        durationMs: 0,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 0,
+        channels: 1,
+        fileSizeBytes: 17479833,
+        peaks: [],
+        driveFileId: 'drive-h-ch2-raw',
+        driveFileName: '2026-11-15 15.30.08.m4a',
+        syncStatus: 'cloud_only',
+        createdAt: 1300,
+        updatedAt: 1300,
+      },
+      // Already-rescanned cloud_only generic-named Chapter 3 sitting at the end:
+      {
+        id: 'rec-h-ch3',
+        projectId: book.id,
+        name: '2026-11-15 21.34.10',
+        notes: '',
+        orderIndex: 4,
+        durationMs: 0,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 0,
+        channels: 1,
+        fileSizeBytes: ch3Bytes.byteLength,
+        peaks: [],
+        driveFileId: 'drive-h-ch3-raw',
+        driveFileName: '2026-11-15 21.34.10.m4a',
+        syncStatus: 'cloud_only',
+        createdAt: 1400,
+        updatedAt: 1400,
+      },
+    ];
+
+    await putProject(book);
+    for (const r of initialRecs) {
+      if (r.syncStatus === 'synced') {
+        await putRecording(r, new Blob([new Uint8Array([1])], { type: 'audio/mp4' }));
+      } else {
+        await putRecording(r);
+      }
+    }
+
+    let currentManifest: DriveProjectMetadataFile = {
+      schemaVersion: 1,
+      id: book.id,
+      title: book.title,
+      author: book.author,
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: book.coverColor,
+      createdAt: 1000,
+      updatedAt: 2000,
+      recordings: initialRecs.map((r) => ({
+        id: r.id,
+        name: r.name,
+        notes: r.notes,
+        recordedBy: r.recordedBy,
+        orderIndex: r.orderIndex,
+        durationMs: r.durationMs,
+        mimeType: r.mimeType,
+        extension: r.extension,
+        sampleRate: r.sampleRate,
+        channels: r.channels,
+        fileSizeBytes: r.fileSizeBytes,
+        peaks: r.peaks,
+        driveFileId: r.driveFileId,
+        driveFileName: r.driveFileName!,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      })),
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/rescan-root?fields=')) {
+        return jsonResponse({
+          id: 'rescan-root',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files/matilda-heal-folder?fields=')) {
+        return jsonResponse({
+          id: 'matilda-heal-folder',
+          name: 'Matilda',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('matilda-heal-folder') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'matilda-heal-meta', name: 'project.json', mimeType: 'application/json' },
+            { id: 'drive-h-ch1', name: '01 - Cititoarea.m4a', mimeType: 'audio/mp4', size: '50000', md5Checksum: 'md5-h-1' },
+            { id: 'drive-h-ch2-ui', name: '02 - Domnul wormud cel mai grozav vânzător de mașini.m4a', mimeType: 'audio/mp4', size: '17479833', md5Checksum: 'md5-h-2' },
+            { id: 'drive-h-lav', name: '03 - Lavender.m4a', mimeType: 'audio/mp4', size: '30000', md5Checksum: 'md5-h-lav' },
+            { id: 'drive-h-ch2-raw', name: '2026-11-15 15.30.08.m4a', mimeType: 'audio/mp4', size: '17479833', md5Checksum: 'md5-h-2' },
+            { id: 'drive-h-ch3-raw', name: '2026-11-15 21.34.10.m4a', mimeType: 'audio/mp4', size: String(ch3Bytes.byteLength), md5Checksum: 'md5-h-3' },
+          ],
+        });
+      }
+      if (url.includes('/files/matilda-heal-meta?alt=media')) {
+        return jsonResponse(currentManifest);
+      }
+      if (url.includes('/files/drive-h-ch3-raw?alt=media')) {
+        const rangeHeader = (init?.headers as Record<string, string> | undefined)?.Range;
+        const m = rangeHeader?.match(/bytes=(\d+)-(\d+)/);
+        if (m) {
+          const start = Number(m[1]);
+          const end = Math.min(ch3Bytes.byteLength - 1, Number(m[2]));
+          return new Response(
+            ch3Bytes.slice(start, end + 1).buffer as ArrayBuffer,
+            { status: 206 },
+          );
+        }
+        return new Response(ch3Bytes.buffer as ArrayBuffer, { status: 200 });
+      }
+      if (url.includes('uploadType=multipart')) {
+        currentManifest = extractMultipartJsonPayload<DriveProjectMetadataFile>(
+          String(init?.body || ''),
+        );
+        return jsonResponse({
+          id: 'matilda-heal-meta',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const client = new DriveClient('test-token');
+    const settings = {
+      ...getDefaultSettings(),
+      driveRootFolderId: 'rescan-root',
+    };
+
+    const firstRes = await rescanBookDriveFolder(book.id, settings, undefined, client);
+    expect(firstRes).toMatchObject({
+      addedChapters: 0,
+      removedOrphans: 0,
+      removedDuplicates: 1,
+      updatedMetadata: 1,
+    });
+
+    const healedRecs = await listProjectRecordings(book.id);
+    expect(healedRecs.map((r) => r.name)).toEqual([
+      'Cititoarea',
+      'Domnul wormud cel mai grozav vânzător de mașini',
+      'Pălăria și lipiciul',
+      'Lavender',
+    ]);
+    expect(healedRecs.map((r) => r.orderIndex)).toEqual([0, 1, 2, 3]);
+    expect(healedRecs[2].recordedBy).toBe('Bogdan');
+    expect(currentManifest.deletedRecordingIds).toContain('rec-h-dup');
+
+    // Second Rescan is completely idempotent and never resurrects the MD5 duplicate
+    const secondRes = await rescanBookDriveFolder(book.id, settings, undefined, client);
+    expect(secondRes).toEqual({
+      rootFolderId: 'rescan-root',
+      folderFound: true,
+      addedChapters: 0,
+      removedOrphans: 0,
+      updatedCover: false,
+    });
+    expect((await listProjectRecordings(book.id)).map((r) => r.name)).toEqual([
+      'Cititoarea',
+      'Domnul wormud cel mai grozav vânzător de mașini',
+      'Pălăria și lipiciul',
+      'Lavender',
+    ]);
+  });
+
   it('never binds an unlinked book to a same-named Drive folder belonging to a different project.id (ADR-05 Invariant #6)', async () => {
     const newBook: BookProject = {
       id: 'book-wife-new',

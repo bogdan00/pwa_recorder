@@ -9,12 +9,12 @@ const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 const FILE_SUMMARY_FIELDS =
-  'id,name,mimeType,modifiedTime,ownedByMe,shared,capabilities(canEdit,canAddChildren,canShare)';
+  'id,name,mimeType,size,md5Checksum,modifiedTime,ownedByMe,shared,capabilities(canEdit,canAddChildren,canShare)';
 const FILE_LIST_FIELDS =
-  'nextPageToken,files(id,name,mimeType,size,modifiedTime,ownedByMe,shared,capabilities(canEdit,canAddChildren,canShare))';
+  'nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime,ownedByMe,shared,capabilities(canEdit,canAddChildren,canShare))';
 const VISIBLE_LIST_FIELDS =
   'files(id,name,mimeType,parents,modifiedTime,ownedByMe,shared,capabilities(canEdit,canAddChildren,canShare))';
-const UPLOAD_SUMMARY_FIELDS = 'id,name,mimeType,size,modifiedTime';
+const UPLOAD_SUMMARY_FIELDS = 'id,name,mimeType,size,md5Checksum,modifiedTime';
 const PERMISSION_FIELDS = 'id,type,role,emailAddress,displayName';
 
 export class DriveApiError extends Error {
@@ -32,6 +32,7 @@ export interface DriveFileSummary {
   mimeType: string;
   parents?: string[];
   size?: string;
+  md5Checksum?: string;
   modifiedTime?: string;
   ownedByMe?: boolean;
   shared?: boolean;
@@ -341,6 +342,36 @@ export class DriveClient {
       `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
     );
     return res.blob();
+  }
+
+  /**
+   * Downloads an inclusive byte range `[start, endInclusive]` using HTTP `Range`
+   * requests so container headers/metadata can be inspected without downloading
+   * full audio files. Falls back cleanly to slicing if the server/mock returns `200 OK`.
+   */
+  async downloadFileRange(
+    fileId: string,
+    start: number,
+    endInclusive: number,
+  ): Promise<ArrayBuffer> {
+    const safeStart = Math.max(0, Math.floor(start));
+    const safeEnd = Math.max(safeStart, Math.floor(endInclusive));
+    const res = await this.request(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
+      {
+        headers: {
+          Range: `bytes=${safeStart}-${safeEnd}`,
+        },
+      },
+    );
+    const buf = await res.arrayBuffer();
+    if (res.status === 206) {
+      return buf;
+    }
+    if (safeStart < buf.byteLength) {
+      return buf.slice(safeStart, Math.min(buf.byteLength, safeEnd + 1));
+    }
+    return new ArrayBuffer(0);
   }
 
   async downloadJsonFile<T>(fileId: string): Promise<T> {

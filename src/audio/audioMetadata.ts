@@ -40,6 +40,110 @@ export interface ResolvedImportedChapterMeta {
   embeddedMetadata: EmbeddedAudioMetadata;
 }
 
+/**
+ * Abstract random-access byte reader used to parse container headers/atoms
+ * without loading full audio files into RAM (works over both `Blob.slice()`
+ * and remote HTTP `Range` requests).
+ */
+export interface ByteSliceSource {
+  readonly size: number;
+  sliceBytes(start: number, end: number): Promise<ArrayBuffer>;
+}
+
+export function blobToByteSliceSource(blob: Blob): ByteSliceSource {
+  return {
+    size: blob.size,
+    sliceBytes: (start, end) => blobToArrayBuffer(blob.slice(start, end)),
+  };
+}
+
+export interface CachedRangeOptions {
+  /** Minimum prefetch window size in bytes (default: 64 KB). */
+  chunkBytes?: number;
+  /** Snap fetch to EOF when remaining tail is <= this many bytes (default: 256 KB). */
+  tailSnapBytes?: number;
+  /** Maximum number of remote range fetches per file (default: 8). */
+  maxRequests?: number;
+  /** Maximum total bytes fetched per file (default: 1 MB). */
+  maxTotalBytes?: number;
+}
+
+/**
+ * Wraps an inclusive-end remote range fetcher (`fetchRange(start, endInclusive)`)
+ * in a cached `ByteSliceSource` so MP4 (`moov`-at-start or `moov`-at-end), ID3,
+ * WAV `LIST INFO`, and Ogg/FLAC headers are read in typically 1-2 tiny HTTP requests.
+ */
+export function createCachedRangeByteSliceSource(
+  size: number,
+  fetchRange: (start: number, endInclusive: number) => Promise<ArrayBuffer>,
+  options?: CachedRangeOptions,
+): ByteSliceSource {
+  const safeSize = Math.max(0, Math.floor(size));
+  const chunkBytes = Math.max(1024, options?.chunkBytes ?? 64 * 1024);
+  const tailSnapBytes = Math.max(chunkBytes, options?.tailSnapBytes ?? 256 * 1024);
+  const maxRequests = Math.max(1, options?.maxRequests ?? 8);
+  const maxTotalBytes = Math.max(chunkBytes, options?.maxTotalBytes ?? 1024 * 1024);
+
+  const windows: Array<{ start: number; end: number; bytes: Uint8Array }> = [];
+  let requestsMade = 0;
+  let bytesFetched = 0;
+
+  return {
+    size: safeSize,
+    async sliceBytes(reqStart: number, reqEnd: number): Promise<ArrayBuffer> {
+      const start = Math.max(0, Math.min(safeSize, Math.floor(reqStart)));
+      const end = Math.max(start, Math.min(safeSize, Math.floor(reqEnd)));
+      if (end <= start) return new ArrayBuffer(0);
+
+      for (const win of windows) {
+        if (start >= win.start && end <= win.end) {
+          return win.bytes.slice(start - win.start, end - win.start).buffer;
+        }
+      }
+
+      if (requestsMade >= maxRequests) {
+        return new ArrayBuffer(0);
+      }
+
+      const fetchStart = start;
+      let fetchEnd: number;
+      if (safeSize - start <= tailSnapBytes) {
+        fetchEnd = safeSize;
+      } else {
+        fetchEnd = Math.min(safeSize, Math.max(end, start + chunkBytes));
+      }
+
+      const remainingBudget = maxTotalBytes - bytesFetched;
+      if (remainingBudget <= 0) {
+        return new ArrayBuffer(0);
+      }
+      if (fetchEnd - fetchStart > remainingBudget) {
+        if (end - start <= remainingBudget) {
+          fetchEnd = end;
+        } else {
+          return new ArrayBuffer(0);
+        }
+      }
+
+      requestsMade += 1;
+      const buf = await fetchRange(fetchStart, fetchEnd - 1);
+      const bytes = new Uint8Array(buf);
+      bytesFetched += bytes.byteLength;
+      if (bytes.byteLength > 0) {
+        windows.push({
+          start: fetchStart,
+          end: fetchStart + bytes.byteLength,
+          bytes,
+        });
+      }
+
+      const localEnd = Math.min(bytes.byteLength, end - fetchStart);
+      if (localEnd <= 0) return new ArrayBuffer(0);
+      return bytes.slice(0, localEnd).buffer;
+    },
+  };
+}
+
 const MAX_METADATA_BOX_BYTES = 2 * 1024 * 1024; // 2 MB safety cap per tag block
 const MAX_BOX_WALK_STEPS = 128;
 
@@ -168,14 +272,14 @@ interface BoxHeader {
   end: number;
 }
 
-async function readMp4BoxHeaderFromBlob(
-  blob: Blob,
+async function readMp4BoxHeaderFromSource(
+  source: ByteSliceSource,
   offset: number,
   containerEnd: number,
 ): Promise<BoxHeader | null> {
   if (offset + 8 > containerEnd) return null;
   const sliceLen = Math.min(16, containerEnd - offset);
-  const buf = await blobToArrayBuffer(blob.slice(offset, offset + sliceLen));
+  const buf = await source.sliceBytes(offset, offset + sliceLen);
   if (buf.byteLength < 8) return null;
   const view = new DataView(buf);
   let size = view.getUint32(0, false);
@@ -403,17 +507,17 @@ function parseMp4UdtaContainer(
   }
 }
 
-export async function readMp4MetadataFromBlob(
-  blob: Blob,
+export async function readMp4MetadataFromSource(
+  source: ByteSliceSource,
 ): Promise<EmbeddedAudioMetadata> {
   const meta: EmbeddedAudioMetadata = {};
   let pos = 0;
   let steps = 0;
 
   // Walk top-level boxes; jump directly over `mdat` without reading its bytes!
-  while (pos + 8 <= blob.size && steps < MAX_BOX_WALK_STEPS) {
+  while (pos + 8 <= source.size && steps < MAX_BOX_WALK_STEPS) {
     steps += 1;
-    const box = await readMp4BoxHeaderFromBlob(blob, pos, blob.size);
+    const box = await readMp4BoxHeaderFromSource(source, pos, source.size);
     if (!box) break;
 
     if (box.type === 'moov') {
@@ -422,15 +526,16 @@ export async function readMp4MetadataFromBlob(
       let childSteps = 0;
       while (childPos + 8 <= box.end && childSteps < MAX_BOX_WALK_STEPS) {
         childSteps += 1;
-        const child = await readMp4BoxHeaderFromBlob(blob, childPos, box.end);
+        const child = await readMp4BoxHeaderFromSource(source, childPos, box.end);
         if (!child) break;
 
         if (
           (child.type === 'udta' || child.type === 'meta') &&
           child.size <= MAX_METADATA_BOX_BYTES
         ) {
-          const buf = await blobToArrayBuffer(
-            blob.slice(child.start + child.headerSize, child.end),
+          const buf = await source.sliceBytes(
+            child.start + child.headerSize,
+            child.end,
           );
           const bytes = new Uint8Array(buf);
           const view = new DataView(buf);
@@ -449,6 +554,12 @@ export async function readMp4MetadataFromBlob(
   }
 
   return finalizeMetadata(meta);
+}
+
+export function readMp4MetadataFromBlob(
+  blob: Blob,
+): Promise<EmbeddedAudioMetadata> {
+  return readMp4MetadataFromSource(blobToByteSliceSource(blob));
 }
 
 // ---------------------------------------------------------------------------
@@ -508,102 +619,104 @@ function decodeSynchsafeUint32(bytes: Uint8Array, offset: number): number {
   );
 }
 
-export async function readId3MetadataFromBlob(
-  blob: Blob,
+export async function readId3MetadataFromSource(
+  source: ByteSliceSource,
 ): Promise<EmbeddedAudioMetadata> {
   const meta: EmbeddedAudioMetadata = {};
 
-  if (blob.size >= 10) {
-    const hdrBuf = await blobToArrayBuffer(blob.slice(0, 10));
-    const hdr = new Uint8Array(hdrBuf);
-    if (hdr[0] === 0x49 && hdr[1] === 0x44 && hdr[2] === 0x33) {
-      const majorVersion = hdr[3];
-      const tagSize = decodeSynchsafeUint32(hdr, 6);
-      const readLen = Math.min(tagSize, MAX_METADATA_BOX_BYTES, blob.size - 10);
-      if (readLen > 0) {
-        const bodyBuf = await blobToArrayBuffer(blob.slice(10, 10 + readLen));
-        const bytes = new Uint8Array(bodyBuf);
-        const view = new DataView(bodyBuf);
-        let pos = 0;
+  if (source.size >= 10) {
+    const hdrBuf = await source.sliceBytes(0, 10);
+    if (hdrBuf.byteLength >= 10) {
+      const hdr = new Uint8Array(hdrBuf);
+      if (hdr[0] === 0x49 && hdr[1] === 0x44 && hdr[2] === 0x33) {
+        const majorVersion = hdr[3];
+        const tagSize = decodeSynchsafeUint32(hdr, 6);
+        const readLen = Math.min(tagSize, MAX_METADATA_BOX_BYTES, source.size - 10);
+        if (readLen > 0) {
+          const bodyBuf = await source.sliceBytes(10, 10 + readLen);
+          const bytes = new Uint8Array(bodyBuf);
+          const view = new DataView(bodyBuf);
+          let pos = 0;
 
-        // Skip optional extended header (bit 6 of flags)
-        if ((hdr[5] & 0x40) !== 0 && bytes.length >= 4) {
-          const extSize =
-            majorVersion === 4
-              ? decodeSynchsafeUint32(bytes, 0)
-              : view.getUint32(0, false) + 4;
-          if (extSize > 0 && extSize < bytes.length) {
-            pos = extSize;
-          }
-        }
-
-        const isV22 = majorVersion === 2;
-        const frameHdrLen = isV22 ? 6 : 10;
-
-        while (pos + frameHdrLen <= bytes.length) {
-          if (bytes[pos] === 0) break; // padding reached
-          const frameId = isV22
-            ? decodeLatin1(bytes.subarray(pos, pos + 3))
-            : decodeLatin1(bytes.subarray(pos, pos + 4));
-          const frameSize = isV22
-            ? (bytes[pos + 3] << 16) | (bytes[pos + 4] << 8) | bytes[pos + 5]
-            : majorVersion === 4
-              ? decodeSynchsafeUint32(bytes, pos + 4)
-              : view.getUint32(pos + 4, false);
-
-          if (frameSize <= 0 || pos + frameHdrLen + frameSize > bytes.length) {
-            break;
-          }
-          const payload = bytes.subarray(
-            pos + frameHdrLen,
-            pos + frameHdrLen + frameSize,
-          );
-          pos += frameHdrLen + frameSize;
-
-          if (payload.length < 2) continue;
-          const enc = payload[0];
-          const isUtf16 = enc === 1 || enc === 2;
-
-          if (frameId === 'TIT2' || frameId === 'TT2') {
-            assignTagField(meta, 'title', decodeId3Text(enc, payload.subarray(1)));
-          } else if (frameId === 'TPE1' || frameId === 'TP1') {
-            assignTagField(meta, 'artist', decodeId3Text(enc, payload.subarray(1)));
-          } else if (frameId === 'TALB' || frameId === 'TAL') {
-            assignTagField(meta, 'album', decodeId3Text(enc, payload.subarray(1)));
-          } else if (frameId === 'TRCK' || frameId === 'TRK') {
-            assignTagField(meta, 'track', decodeId3Text(enc, payload.subarray(1)));
-          } else if (frameId === 'COMM' || frameId === 'COM') {
-            // [enc(1)] [lang(3)] [shortDesc\0] [actualCommentText]
-            if (payload.length > 4) {
-              const descTerm = findId3Terminator(payload, 4, isUtf16);
-              const commentText = decodeId3Text(
-                enc,
-                payload.subarray(descTerm.next),
-              );
-              const shortDesc = decodeId3Text(
-                enc,
-                payload.subarray(4, descTerm.end),
-              );
-              assignTagField(meta, 'comment', commentText || shortDesc);
+          // Skip optional extended header (bit 6 of flags)
+          if ((hdr[5] & 0x40) !== 0 && bytes.length >= 4) {
+            const extSize =
+              majorVersion === 4
+                ? decodeSynchsafeUint32(bytes, 0)
+                : view.getUint32(0, false) + 4;
+            if (extSize > 0 && extSize < bytes.length) {
+              pos = extSize;
             }
-          } else if (frameId === 'TXXX') {
-            const descTerm = findId3Terminator(payload, 1, isUtf16);
-            const descKey = cleanTagText(
-              decodeId3Text(enc, payload.subarray(1, descTerm.end)),
-            ).toLowerCase();
-            const valText = decodeId3Text(enc, payload.subarray(descTerm.next));
-            if (
-              descKey === 'description' ||
-              descKey === 'comment' ||
-              descKey === 'notes' ||
-              descKey === 'title' ||
-              descKey === 'narrator'
-            ) {
-              assignTagField(
-                meta,
-                descKey === 'notes' ? 'description' : descKey,
-                valText,
-              );
+          }
+
+          const isV22 = majorVersion === 2;
+          const frameHdrLen = isV22 ? 6 : 10;
+
+          while (pos + frameHdrLen <= bytes.length) {
+            if (bytes[pos] === 0) break; // padding reached
+            const frameId = isV22
+              ? decodeLatin1(bytes.subarray(pos, pos + 3))
+              : decodeLatin1(bytes.subarray(pos, pos + 4));
+            const frameSize = isV22
+              ? (bytes[pos + 3] << 16) | (bytes[pos + 4] << 8) | bytes[pos + 5]
+              : majorVersion === 4
+                ? decodeSynchsafeUint32(bytes, pos + 4)
+                : view.getUint32(pos + 4, false);
+
+            if (frameSize <= 0 || pos + frameHdrLen + frameSize > bytes.length) {
+              break;
+            }
+            const payload = bytes.subarray(
+              pos + frameHdrLen,
+              pos + frameHdrLen + frameSize,
+            );
+            pos += frameHdrLen + frameSize;
+
+            if (payload.length < 2) continue;
+            const enc = payload[0];
+            const isUtf16 = enc === 1 || enc === 2;
+
+            if (frameId === 'TIT2' || frameId === 'TT2') {
+              assignTagField(meta, 'title', decodeId3Text(enc, payload.subarray(1)));
+            } else if (frameId === 'TPE1' || frameId === 'TP1') {
+              assignTagField(meta, 'artist', decodeId3Text(enc, payload.subarray(1)));
+            } else if (frameId === 'TALB' || frameId === 'TAL') {
+              assignTagField(meta, 'album', decodeId3Text(enc, payload.subarray(1)));
+            } else if (frameId === 'TRCK' || frameId === 'TRK') {
+              assignTagField(meta, 'track', decodeId3Text(enc, payload.subarray(1)));
+            } else if (frameId === 'COMM' || frameId === 'COM') {
+              // [enc(1)] [lang(3)] [shortDesc\0] [actualCommentText]
+              if (payload.length > 4) {
+                const descTerm = findId3Terminator(payload, 4, isUtf16);
+                const commentText = decodeId3Text(
+                  enc,
+                  payload.subarray(descTerm.next),
+                );
+                const shortDesc = decodeId3Text(
+                  enc,
+                  payload.subarray(4, descTerm.end),
+                );
+                assignTagField(meta, 'comment', commentText || shortDesc);
+              }
+            } else if (frameId === 'TXXX') {
+              const descTerm = findId3Terminator(payload, 1, isUtf16);
+              const descKey = cleanTagText(
+                decodeId3Text(enc, payload.subarray(1, descTerm.end)),
+              ).toLowerCase();
+              const valText = decodeId3Text(enc, payload.subarray(descTerm.next));
+              if (
+                descKey === 'description' ||
+                descKey === 'comment' ||
+                descKey === 'notes' ||
+                descKey === 'title' ||
+                descKey === 'narrator'
+              ) {
+                assignTagField(
+                  meta,
+                  descKey === 'notes' ? 'description' : descKey,
+                  valText,
+                );
+              }
             }
           }
         }
@@ -612,20 +725,20 @@ export async function readId3MetadataFromBlob(
   }
 
   // Fallback: 128-byte ID3v1 tag at very end of file
-  if (!meta.title && !meta.comment && !meta.artist && blob.size >= 128) {
-    const tailBuf = await blobToArrayBuffer(
-      blob.slice(blob.size - 128, blob.size),
-    );
-    const tail = new Uint8Array(tailBuf);
-    if (tail[0] === 0x54 && tail[1] === 0x41 && tail[2] === 0x47) {
-      assignTagField(meta, 'title', decodeLatin1(tail.subarray(3, 33)));
-      assignTagField(meta, 'artist', decodeLatin1(tail.subarray(33, 63)));
-      assignTagField(meta, 'album', decodeLatin1(tail.subarray(63, 93)));
-      const hasTrack = tail[125] === 0 && tail[126] > 0;
-      const commentBytes = tail.subarray(97, hasTrack ? 125 : 127);
-      assignTagField(meta, 'comment', decodeLatin1(commentBytes));
-      if (hasTrack && !meta.trackNumber) {
-        meta.trackNumber = tail[126];
+  if (!meta.title && !meta.comment && !meta.artist && source.size >= 128) {
+    const tailBuf = await source.sliceBytes(source.size - 128, source.size);
+    if (tailBuf.byteLength >= 128) {
+      const tail = new Uint8Array(tailBuf);
+      if (tail[0] === 0x54 && tail[1] === 0x41 && tail[2] === 0x47) {
+        assignTagField(meta, 'title', decodeLatin1(tail.subarray(3, 33)));
+        assignTagField(meta, 'artist', decodeLatin1(tail.subarray(33, 63)));
+        assignTagField(meta, 'album', decodeLatin1(tail.subarray(63, 93)));
+        const hasTrack = tail[125] === 0 && tail[126] > 0;
+        const commentBytes = tail.subarray(97, hasTrack ? 125 : 127);
+        assignTagField(meta, 'comment', decodeLatin1(commentBytes));
+        if (hasTrack && !meta.trackNumber) {
+          meta.trackNumber = tail[126];
+        }
       }
     }
   }
@@ -633,17 +746,24 @@ export async function readId3MetadataFromBlob(
   return finalizeMetadata(meta);
 }
 
+export function readId3MetadataFromBlob(
+  blob: Blob,
+): Promise<EmbeddedAudioMetadata> {
+  return readId3MetadataFromSource(blobToByteSliceSource(blob));
+}
+
 // ---------------------------------------------------------------------------
 // 3. WAV (`RIFF` -> `LIST` `INFO`)
 // ---------------------------------------------------------------------------
 
-export async function readWavInfoMetadataFromBlob(
-  blob: Blob,
+export async function readWavInfoMetadataFromSource(
+  source: ByteSliceSource,
 ): Promise<EmbeddedAudioMetadata> {
   const meta: EmbeddedAudioMetadata = {};
-  if (blob.size < 20) return meta;
+  if (source.size < 20) return meta;
 
-  const headBuf = await blobToArrayBuffer(blob.slice(0, 12));
+  const headBuf = await source.sliceBytes(0, 12);
+  if (headBuf.byteLength < 12) return meta;
   const headView = new DataView(headBuf);
   if (readFourCC(headView, 0) !== 'RIFF' || readFourCC(headView, 8) !== 'WAVE') {
     return meta;
@@ -651,21 +771,21 @@ export async function readWavInfoMetadataFromBlob(
 
   let pos = 12;
   let steps = 0;
-  while (pos + 8 <= blob.size && steps < MAX_BOX_WALK_STEPS) {
+  while (pos + 8 <= source.size && steps < MAX_BOX_WALK_STEPS) {
     steps += 1;
-    const hdrBuf = await blobToArrayBuffer(blob.slice(pos, pos + 8));
+    const hdrBuf = await source.sliceBytes(pos, pos + 8);
     if (hdrBuf.byteLength < 8) break;
     const hdrView = new DataView(hdrBuf);
     const chunkId = readFourCC(hdrView, 0);
     const chunkSize = hdrView.getUint32(4, true);
-    const chunkEnd = Math.min(blob.size, pos + 8 + chunkSize);
+    const chunkEnd = Math.min(source.size, pos + 8 + chunkSize);
 
     if (
       chunkId === 'LIST' &&
       chunkSize >= 4 &&
       chunkSize <= MAX_METADATA_BOX_BYTES
     ) {
-      const listBuf = await blobToArrayBuffer(blob.slice(pos + 8, chunkEnd));
+      const listBuf = await source.sliceBytes(pos + 8, chunkEnd);
       const listBytes = new Uint8Array(listBuf);
       const listView = new DataView(listBuf);
       if (listBytes.length >= 4 && readFourCC(listView, 0) === 'INFO') {
@@ -690,6 +810,12 @@ export async function readWavInfoMetadataFromBlob(
   }
 
   return finalizeMetadata(meta);
+}
+
+export function readWavInfoMetadataFromBlob(
+  blob: Blob,
+): Promise<EmbeddedAudioMetadata> {
+  return readWavInfoMetadataFromSource(blobToByteSliceSource(blob));
 }
 
 // ---------------------------------------------------------------------------
@@ -723,13 +849,14 @@ function parseVorbisCommentPayload(
   }
 }
 
-export async function readVorbisCommentsFromBlob(
-  blob: Blob,
+export async function readVorbisCommentsFromSource(
+  source: ByteSliceSource,
 ): Promise<EmbeddedAudioMetadata> {
   const meta: EmbeddedAudioMetadata = {};
-  const sliceLen = Math.min(blob.size, 65536);
+  const sliceLen = Math.min(source.size, 65536);
   if (sliceLen < 16) return meta;
-  const buf = await blobToArrayBuffer(blob.slice(0, sliceLen));
+  const buf = await source.sliceBytes(0, sliceLen);
+  if (buf.byteLength < 16) return meta;
   const bytes = new Uint8Array(buf);
   const view = new DataView(buf);
 
@@ -782,31 +909,49 @@ export async function readVorbisCommentsFromBlob(
   return finalizeMetadata(meta);
 }
 
+export function readVorbisCommentsFromBlob(
+  blob: Blob,
+): Promise<EmbeddedAudioMetadata> {
+  return readVorbisCommentsFromSource(blobToByteSliceSource(blob));
+}
+
 /**
- * Extracts embedded container metadata from an audio Blob/File in O(1) memory.
+ * Extracts embedded container metadata from any `ByteSliceSource` (local Blob
+ * or remote HTTP `Range` source) in O(1) memory.
  * Never throws; returns an empty object if no tags are present or unreadable.
  */
-export async function extractAudioMetadataFromBlob(
-  blob: Blob,
+export async function extractAudioMetadataFromSource(
+  source: ByteSliceSource,
   extension: AudioExtension,
 ): Promise<EmbeddedAudioMetadata> {
   try {
     switch (extension) {
       case 'm4a':
-        return await readMp4MetadataFromBlob(blob);
+        return await readMp4MetadataFromSource(source);
       case 'mp3':
-        return await readId3MetadataFromBlob(blob);
+        return await readId3MetadataFromSource(source);
       case 'wav':
-        return await readWavInfoMetadataFromBlob(blob);
+        return await readWavInfoMetadataFromSource(source);
       case 'ogg':
       case 'flac':
-        return await readVorbisCommentsFromBlob(blob);
+        return await readVorbisCommentsFromSource(source);
       default:
         return {};
     }
   } catch {
     return {};
   }
+}
+
+/**
+ * Extracts embedded container metadata from an audio Blob/File in O(1) memory.
+ * Never throws; returns an empty object if no tags are present or unreadable.
+ */
+export function extractAudioMetadataFromBlob(
+  blob: Blob,
+  extension: AudioExtension,
+): Promise<EmbeddedAudioMetadata> {
+  return extractAudioMetadataFromSource(blobToByteSliceSource(blob), extension);
 }
 
 // ---------------------------------------------------------------------------

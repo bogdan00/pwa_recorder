@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  AudioExtension,
   BookMergeRedirect,
   BookProject,
   DriveAccessProposal,
@@ -49,7 +50,16 @@ import {
   detectImportedAudioFormat,
   inspectImportedAudioFile,
 } from '../audio/audioImporter';
-import { isGenericRecorderTitle } from '../audio/audioMetadata';
+import {
+  buildInsertedChapterOrder,
+  createCachedRangeByteSliceSource,
+  extractAudioMetadataFromBlob,
+  extractAudioMetadataFromSource,
+  isGenericRecorderTitle,
+  resolveImportedChapterMetadata,
+  type ResolvedImportedChapterMeta,
+  type TrackedChapterSlot,
+} from '../audio/audioMetadata';
 import { normalizeAudioBlobType } from '../player/playbackBlob';
 
 export interface SyncProgressUpdate {
@@ -2206,6 +2216,8 @@ export interface RescanBookDriveResult {
   folderFound: boolean;
   addedChapters: number;
   removedOrphans: number;
+  removedDuplicates?: number;
+  updatedMetadata?: number;
   updatedCover: boolean;
   skippedReadOnly?: boolean;
 }
@@ -2217,11 +2229,77 @@ const RESCAN_COVER_NAMES = new Set([
   'cover.webp',
 ]);
 
+function normalizeChapterTitleForDedup(raw: string | undefined | null): string {
+  if (!raw) return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function makeTitleSizeKey(
+  title: string | undefined | null,
+  fileSizeBytes: number,
+): string | null {
+  if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) return null;
+  const norm = normalizeChapterTitleForDedup(title);
+  if (!norm) return null;
+  return `${norm}::${Math.floor(fileSizeBytes)}`;
+}
+
+async function probeDriveAudioMetadata(
+  client: DriveClient,
+  fileId: string,
+  fileSize: number,
+  fileName: string,
+  derivedTitle: string,
+  extension: AudioExtension,
+  fallbackIndex: number,
+): Promise<ResolvedImportedChapterMeta> {
+  const embedded =
+    fileSize > 0
+      ? await extractAudioMetadataFromSource(
+          createCachedRangeByteSliceSource(fileSize, (start, endInclusive) =>
+            client.downloadFileRange(fileId, start, endInclusive),
+          ),
+          extension,
+        )
+      : {};
+  return resolveImportedChapterMetadata(
+    fileName,
+    derivedTitle,
+    embedded,
+    fallbackIndex,
+  );
+}
+
+function compareRecordingAuthority(a: Recording, b: Recording): number {
+  const aLocal = a.syncStatus !== 'cloud_only' ? 1 : 0;
+  const bLocal = b.syncStatus !== 'cloud_only' ? 1 : 0;
+  if (aLocal !== bLocal) return bLocal - aLocal;
+
+  const aNamed = !isGenericRecorderTitle(a.name) ? 1 : 0;
+  const bNamed = !isGenericRecorderTitle(b.name) ? 1 : 0;
+  if (aNamed !== bNamed) return bNamed - aNamed;
+
+  const aHydrated = a.durationMs > 0 || a.peaks.length > 0 ? 1 : 0;
+  const bHydrated = b.durationMs > 0 || b.peaks.length > 0 ? 1 : 0;
+  if (aHydrated !== bHydrated) return bHydrated - aHydrated;
+
+  return a.orderIndex - b.orderIndex;
+}
+
 /**
  * Rescans a book's Google Drive directory for audio files dropped directly into Drive
- * (outside StoryTape), cleans up orphaned `cloud_only` chapters whose Drive files were
- * deleted, optionally picks up a cover image, and updates `project.json` so all devices
- * stay in sync without re-uploading any discovered audio files.
+ * (outside StoryTape), reads embedded container metadata via lightweight HTTP `Range`
+ * byte slices, deduplicates against already-tracked chapters (by `md5Checksum` and
+ * resolved title + byte size), self-heals existing `cloud_only` generic/duplicate
+ * entries, inserts tracked chapters at their natural 1-based slot, cleans up orphaned
+ * `cloud_only` chapters whose Drive files were deleted, optionally picks up a cover
+ * image, and updates `project.json` so all devices stay in sync without re-uploading
+ * any discovered audio files.
  */
 export async function rescanBookDriveFolder(
   projectId: string,
@@ -2335,41 +2413,172 @@ export async function rescanBookDriveFolder(
       }
     }
 
-    const presentIds = new Set(files.map((f) => f.id));
-    const presentNamesLower = new Set(files.map((f) => f.name.toLowerCase()));
+    const fileById = new Map(files.map((f) => [f.id, f]));
+    const fileByNameLower = new Map(
+      files.map((f) => [f.name.toLowerCase(), f]),
+    );
+    const findDriveFileForRec = (rec: Recording): DriveFileSummary | undefined =>
+      (rec.driveFileId ? fileById.get(rec.driveFileId) : undefined) ??
+      (rec.driveFileName
+        ? fileByNameLower.get(rec.driveFileName.toLowerCase())
+        : undefined);
+
     const deletedIdsSet = new Set(freshProject.deletedRecordingIds ?? []);
 
-    const survivingRecs: Recording[] = [];
+    // Step 1: Drop orphaned cloud_only recordings whose files were deleted from Drive
+    const presentRecs: Recording[] = [];
     let removedOrphans = 0;
 
     for (const rec of localRecs) {
-      const hasDriveMatch =
-        (rec.driveFileId && presentIds.has(rec.driveFileId)) ||
-        (rec.driveFileName &&
-          presentNamesLower.has(rec.driveFileName.toLowerCase()));
-
-      if (rec.syncStatus === 'cloud_only' && !hasDriveMatch) {
+      const matchedFile = findDriveFileForRec(rec);
+      if (rec.syncStatus === 'cloud_only' && !matchedFile) {
         await deleteRecording(rec.id);
         deletedIdsSet.add(rec.id);
         removedOrphans += 1;
       } else {
-        survivingRecs.push(rec);
+        presentRecs.push(rec);
       }
     }
 
-    if (removedOrphans > 0) {
-      for (let i = 0; i < survivingRecs.length; i += 1) {
-        if (survivingRecs[i].orderIndex !== i) {
-          survivingRecs[i] = {
-            ...survivingRecs[i],
-            orderIndex: i,
-            updatedAt: now,
-          };
-          await putRecording(survivingRecs[i]);
+    // Step 2 (Pass A): Self-heal existing generic-named / duplicate cloud_only entries
+    // Walk in authority order so synced & properly named chapters always win over
+    // cloud_only duplicates. Never auto-delete locally cached recordings.
+    const rankedExisting = presentRecs.slice().sort(compareRecordingAuthority);
+    const trackedMd5s = new Set<string>();
+    const trackedTitleSizes = new Set<string>();
+    const duplicateDropIds = new Set<string>();
+    const resolvedExistingMeta = new Map<string, ResolvedImportedChapterMeta>();
+
+    for (const rec of rankedExisting) {
+      const driveFile = findDriveFileForRec(rec);
+      const md5 = driveFile?.md5Checksum?.trim().toLowerCase() || '';
+      const effSize = rec.fileSizeBytes || Number(driveFile?.size) || 0;
+
+      // Fast exact content duplicate check via Drive md5Checksum (zero Range reads)
+      if (rec.syncStatus === 'cloud_only' && md5 && trackedMd5s.has(md5)) {
+        duplicateDropIds.add(rec.id);
+        continue;
+      }
+
+      // Probe embedded metadata for generic-named chapters (e.g. timestamp filenames
+      // like "2026-11-15 21.34.10") so we can resolve their real chapter title & track
+      // number AND catch title+size duplicates even when md5Checksum is unavailable.
+      let resolved: ResolvedImportedChapterMeta | undefined;
+      const shouldProbeExisting =
+        isGenericRecorderTitle(rec.name) &&
+        (rec.syncStatus === 'cloud_only' ||
+          !/^\d{2,}\s*-\s*/.test(rec.driveFileName || ''));
+
+      if (shouldProbeExisting) {
+        const fileName = rec.driveFileName || `${rec.name}.${rec.extension}`;
+        const derivedTitle = deriveChapterNameFromFileName(
+          fileName,
+          rec.orderIndex,
+        );
+        if (rec.syncStatus !== 'cloud_only') {
+          const localBlob = await getRecordingBlob(rec.id);
+          if (localBlob) {
+            const embedded = await extractAudioMetadataFromBlob(
+              localBlob,
+              rec.extension,
+            );
+            resolved = resolveImportedChapterMetadata(
+              fileName,
+              derivedTitle,
+              embedded,
+              rec.orderIndex,
+            );
+          }
+        } else if (driveFile && effSize > 0) {
+          resolved = await probeDriveAudioMetadata(
+            client,
+            driveFile.id,
+            effSize,
+            driveFile.name,
+            derivedTitle,
+            rec.extension,
+            rec.orderIndex,
+          );
+        }
+
+        if (
+          resolved &&
+          (resolved.titleSource === 'embedded_description' ||
+            resolved.titleSource === 'embedded_title') &&
+          !isGenericRecorderTitle(resolved.suggestedName)
+        ) {
+          resolvedExistingMeta.set(rec.id, resolved);
+        } else {
+          resolved = undefined;
         }
       }
+
+      const currentTitleSizeKey = !isGenericRecorderTitle(rec.name)
+        ? makeTitleSizeKey(rec.name, effSize)
+        : null;
+      const resolvedTitleSizeKey = resolved
+        ? makeTitleSizeKey(resolved.suggestedName, effSize)
+        : null;
+
+      if (
+        rec.syncStatus === 'cloud_only' &&
+        ((currentTitleSizeKey && trackedTitleSizes.has(currentTitleSizeKey)) ||
+          (resolvedTitleSizeKey && trackedTitleSizes.has(resolvedTitleSizeKey)))
+      ) {
+        duplicateDropIds.add(rec.id);
+        resolvedExistingMeta.delete(rec.id);
+        continue;
+      }
+
+      if (md5) trackedMd5s.add(md5);
+      if (currentTitleSizeKey) trackedTitleSizes.add(currentTitleSizeKey);
+      if (resolvedTitleSizeKey) trackedTitleSizes.add(resolvedTitleSizeKey);
     }
 
+    let removedDuplicates = 0;
+    for (const dupId of duplicateDropIds) {
+      await deleteRecording(dupId);
+      deletedIdsSet.add(dupId);
+      removedDuplicates += 1;
+    }
+
+    const survivingRecs: Recording[] = [];
+    const recById = new Map<string, Recording>();
+    const dirtyIds = new Set<string>();
+    const repositionSlots: TrackedChapterSlot[] = [];
+    let updatedMetadata = 0;
+
+    for (const rec of presentRecs) {
+      if (duplicateDropIds.has(rec.id)) continue;
+      const resolved = resolvedExistingMeta.get(rec.id);
+      let nextRec = rec;
+      if (resolved) {
+        nextRec = {
+          ...rec,
+          name: resolved.suggestedName,
+          notes: rec.notes || resolved.suggestedNotes,
+          recordedBy: rec.recordedBy || resolved.suggestedNarrator,
+          updatedAt: Math.max(rec.updatedAt, now),
+        };
+        dirtyIds.add(nextRec.id);
+        updatedMetadata += 1;
+        if (
+          typeof resolved.trackNumber === 'number' &&
+          resolved.trackNumber >= 1
+        ) {
+          repositionSlots.push({
+            id: nextRec.id,
+            trackNumber: resolved.trackNumber,
+          });
+        }
+      }
+      survivingRecs.push(nextRec);
+      recById.set(nextRec.id, nextRec);
+    }
+
+    // Step 3 (Pass B): Discover untracked audio files in Drive, inspect embedded
+    // metadata via Range requests, skip content/title duplicates, and insert at
+    // natural 1-based track slots.
     const trackedIds = new Set(
       survivingRecs.map((r) => r.driveFileId).filter(Boolean),
     );
@@ -2386,6 +2595,8 @@ export async function rescanBookDriveFolder(
         if (driveCoverFileId && f.id === driveCoverFileId) return false;
         if (trackedIds.has(f.id)) return false;
         if (trackedNamesLower.has(f.name.toLowerCase())) return false;
+        const md5 = f.md5Checksum?.trim().toLowerCase() || '';
+        if (md5 && trackedMd5s.has(md5)) return false;
         return detectImportedAudioFormat(f.name, f.mimeType) !== null;
       })
       .sort((a, b) =>
@@ -2400,31 +2611,64 @@ export async function rescanBookDriveFolder(
       googleAuth.getState().userName?.trim() ||
       undefined;
 
-    const finalRecs = survivingRecs.slice();
+    const incomingSlots: TrackedChapterSlot[] = [];
     let addedChapters = 0;
 
-    for (const file of newAudioCandidates) {
+    for (let idx = 0; idx < newAudioCandidates.length; idx += 1) {
+      const file = newAudioCandidates[idx];
       const detected = detectImportedAudioFormat(file.name, file.mimeType);
       if (!detected) continue;
 
-      const orderIndex = finalRecs.length;
-      const name = deriveChapterNameFromFileName(file.name, orderIndex);
+      const md5 = file.md5Checksum?.trim().toLowerCase() || '';
+      if (md5 && trackedMd5s.has(md5)) continue;
+
+      const fileSize = Number(file.size) || 0;
+      const fallbackOrderIndex = recById.size;
+      const derivedName = deriveChapterNameFromFileName(
+        file.name,
+        fallbackOrderIndex,
+      );
+
+      if (newAudioCandidates.length > 1) {
+        onProgress?.({
+          phase: 'pulling',
+          message: `Inspecting audio metadata (${idx + 1}/${newAudioCandidates.length})…`,
+          current: idx + 1,
+          total: newAudioCandidates.length,
+        });
+      }
+
+      const resolved = await probeDriveAudioMetadata(
+        client,
+        file.id,
+        fileSize,
+        file.name,
+        derivedName,
+        detected.extension,
+        fallbackOrderIndex,
+      );
+
+      const titleSizeKey = makeTitleSizeKey(resolved.suggestedName, fileSize);
+      if (titleSizeKey && trackedTitleSizes.has(titleSizeKey)) {
+        continue;
+      }
+
       const parsedMod = file.modifiedTime ? Date.parse(file.modifiedTime) : NaN;
       const itemTs = now + addedChapters;
       const rec: Recording = {
         id: createId('rec'),
         projectId: freshProject.id,
-        name,
-        notes: '',
-        recordedBy: narratorAttribution,
-        orderIndex,
+        name: resolved.suggestedName,
+        notes: resolved.suggestedNotes,
+        recordedBy: resolved.suggestedNarrator || narratorAttribution,
+        orderIndex: fallbackOrderIndex,
         durationMs: 0,
         mimeType: detected.mimeType,
         extension: detected.extension,
         sampleRate: 0,
         channels: 1,
         deviceLabel: 'Google Drive',
-        fileSizeBytes: Number(file.size) || 0,
+        fileSizeBytes: fileSize,
         peaks: [],
         driveFileId: file.id,
         driveFileName: file.name,
@@ -2432,9 +2676,46 @@ export async function rescanBookDriveFolder(
         createdAt: Number.isFinite(parsedMod) ? parsedMod : itemTs,
         updatedAt: itemTs,
       };
-      await putRecording(rec);
-      finalRecs.push(rec);
+
+      if (md5) trackedMd5s.add(md5);
+      if (titleSizeKey) trackedTitleSizes.add(titleSizeKey);
+
+      recById.set(rec.id, rec);
+      dirtyIds.add(rec.id);
+      incomingSlots.push({ id: rec.id, trackNumber: resolved.trackNumber });
       addedChapters += 1;
+    }
+
+    // Step 4: Compute final chapter order (inserting tracked chapters at their
+    // 1-based slot) and persist any created/updated/reordered chapters.
+    const repositionIdSet = new Set(repositionSlots.map((s) => s.id));
+    const baseIds = survivingRecs
+      .filter((r) => !repositionIdSet.has(r.id))
+      .map((r) => r.id);
+    const allSlotsToInsert = [...repositionSlots, ...incomingSlots];
+    const orderedIds =
+      allSlotsToInsert.length > 0
+        ? buildInsertedChapterOrder(baseIds, allSlotsToInsert, {
+            respectTrackNumbers: true,
+          })
+        : baseIds;
+
+    const finalRecs: Recording[] = [];
+    for (let i = 0; i < orderedIds.length; i += 1) {
+      const existing = recById.get(orderedIds[i]);
+      if (!existing) continue;
+      const orderChanged = existing.orderIndex !== i;
+      const nextRec: Recording = orderChanged
+        ? {
+            ...existing,
+            orderIndex: i,
+            updatedAt: Math.max(existing.updatedAt, now + i),
+          }
+        : existing;
+      if (orderChanged || dirtyIds.has(nextRec.id)) {
+        await putRecording(nextRec);
+      }
+      finalRecs.push(nextRec);
     }
 
     const existingMetaFile = files.find(
@@ -2442,11 +2723,13 @@ export async function rescanBookDriveFolder(
     );
     const metaFileId =
       existingMetaFile?.id ?? freshProject.driveMetadataFileId;
-    const needsManifestWrite =
+    const hasChanges =
       addedChapters > 0 ||
       removedOrphans > 0 ||
-      updatedCover ||
-      !metaFileId;
+      removedDuplicates > 0 ||
+      updatedMetadata > 0 ||
+      updatedCover;
+    const needsManifestWrite = hasChanges || !metaFileId;
 
     const nextDeletedIds = Array.from(deletedIdsSet);
     const hasPendingLocalUploads = finalRecs.some(
@@ -2468,10 +2751,9 @@ export async function rescanBookDriveFolder(
       deletedRecordingIds: nextDeletedIds.length ? nextDeletedIds : undefined,
       syncStatus: hasPendingLocalUploads ? 'pending_upload' : 'synced',
       syncError: undefined,
-      updatedAt:
-        addedChapters > 0 || removedOrphans > 0 || updatedCover
-          ? Math.max(freshProject.updatedAt, now + addedChapters)
-          : freshProject.updatedAt,
+      updatedAt: hasChanges
+        ? Math.max(freshProject.updatedAt, now + finalRecs.length)
+        : freshProject.updatedAt,
     };
 
     if (needsManifestWrite) {
@@ -2496,6 +2778,8 @@ export async function rescanBookDriveFolder(
       scannedFiles: files.length,
       addedChapters,
       removedOrphans,
+      removedDuplicates,
+      updatedMetadata,
       updatedCover,
     });
 
@@ -2504,7 +2788,9 @@ export async function rescanBookDriveFolder(
       message:
         addedChapters > 0
           ? `Found ${addedChapters} new chapter${addedChapters === 1 ? '' : 's'} in Drive.`
-          : 'Google Drive folder is up to date.',
+          : updatedMetadata > 0 || removedDuplicates > 0
+            ? 'Updated chapter metadata from Google Drive.'
+            : 'Google Drive folder is up to date.',
     });
 
     return {
@@ -2512,6 +2798,8 @@ export async function rescanBookDriveFolder(
       folderFound: true,
       addedChapters,
       removedOrphans,
+      ...(removedDuplicates > 0 ? { removedDuplicates } : {}),
+      ...(updatedMetadata > 0 ? { updatedMetadata } : {}),
       updatedCover,
     };
   });

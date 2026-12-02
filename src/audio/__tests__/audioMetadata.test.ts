@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { blobToArrayBuffer } from '../../utils/blob';
 import {
   buildInsertedChapterOrder,
+  createCachedRangeByteSliceSource,
   extractAudioMetadataFromBlob,
+  extractAudioMetadataFromSource,
   isGenericRecorderTitle,
   parseLeadingTrackAndTitle,
   resolveImportedChapterMetadata,
@@ -357,5 +360,51 @@ describe('audioMetadata container parser & smart chapter resolution', () => {
         { respectTrackNumbers: false },
       ),
     ).toEqual(['ch1', 'ch2', 'ch3', 'wormud']);
+  });
+
+  it('parses a large moov-at-end M4A via createCachedRangeByteSliceSource in <= 2 Range requests without reading mdat', async () => {
+    const m4aBlob = buildSyntheticM4aWithAndroidTags({
+      title: '2026-11-15 21.34.10',
+      comment: '3. pălăria și lipiciul',
+      artist: 'Bogdan',
+      mdatBytes: 2 * 1024 * 1024,
+    });
+    const fullBytes = new Uint8Array(await blobToArrayBuffer(m4aBlob));
+    const fetchedRanges: Array<{ start: number; end: number; length: number }> =
+      [];
+
+    const source = createCachedRangeByteSliceSource(
+      fullBytes.byteLength,
+      async (start, endInclusive) => {
+        const slice = fullBytes.slice(start, endInclusive + 1);
+        fetchedRanges.push({
+          start,
+          end: endInclusive,
+          length: slice.byteLength,
+        });
+        return slice.buffer;
+      },
+    );
+
+    const meta = await extractAudioMetadataFromSource(source, 'm4a');
+    expect(meta.comment).toBe('3. pălăria și lipiciul');
+    expect(meta.artist).toBe('Bogdan');
+    expect(meta.title).toBe('2026-11-15 21.34.10');
+
+    const resolved = resolveImportedChapterMetadata(
+      '2026-11-15 21.34.10.m4a',
+      '2026-11-15 21.34.10',
+      meta,
+      12,
+    );
+    expect(resolved.suggestedName).toBe('Pălăria și lipiciul');
+    expect(resolved.trackNumber).toBe(3);
+    expect(resolved.suggestedNarrator).toBe('Bogdan');
+    expect(resolved.titleSource).toBe('embedded_description');
+
+    // Only 2 tiny Range requests (head + tail moov), skipping > 95% of the 2 MB mdat!
+    expect(fetchedRanges.length).toBeLessThanOrEqual(2);
+    const totalBytesFetched = fetchedRanges.reduce((a, r) => a + r.length, 0);
+    expect(totalBytesFetched).toBeLessThan(128 * 1024);
   });
 });

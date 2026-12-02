@@ -900,4 +900,375 @@ test.describe('CUJ-12: Import Custom Audio Files into a Book', () => {
       'Palaria si lipiciul',
     ]);
   });
+
+  test('Drive Rescan reads embedded MP4 tags via HTTP Range, inserts at embedded track slot, and prevents duplicates', async ({
+    page,
+  }) => {
+    const makeBox = (type: string, payload: Buffer): Buffer => {
+      const hdr = Buffer.alloc(8);
+      hdr.writeUInt32BE(8 + payload.length, 0);
+      hdr.write(type, 4, 'latin1');
+      return Buffer.concat([hdr, payload]);
+    };
+    const makeDataAtom = (text: string): Buffer => {
+      const textBuf = Buffer.from(text, 'utf8');
+      const hdr = Buffer.alloc(8);
+      hdr.writeUInt32BE(1, 0); // UTF-8
+      return makeBox('data', Buffer.concat([hdr, textBuf]));
+    };
+    const buildTaggedM4a = (opts: {
+      title: string;
+      comment: string;
+      artist: string;
+      mdatBytes?: number;
+    }): Buffer => {
+      const ftyp = makeBox('ftyp', Buffer.from('mp42\x00\x00\x00\x00isommp42', 'latin1'));
+      const mdat = makeBox('mdat', Buffer.alloc(opts.mdatBytes ?? 128 * 1024));
+      const ilst = makeBox(
+        'ilst',
+        Buffer.concat([
+          makeBox('\xA9ART', makeDataAtom(opts.artist)),
+          makeBox('\xA9nam', makeDataAtom(opts.title)),
+          makeBox('\xA9cmt', makeDataAtom(opts.comment)),
+        ]),
+      );
+      const meta = makeBox(
+        'meta',
+        Buffer.concat([Buffer.alloc(4), makeBox('hdlr', Buffer.alloc(26)), ilst]),
+      );
+      const moov = makeBox(
+        'moov',
+        Buffer.concat([
+          makeBox('mvhd', Buffer.alloc(100)),
+          makeBox('udta', meta),
+        ]),
+      );
+      return Buffer.concat([ftyp, mdat, moov]);
+    };
+
+    const ch1M4a = buildTaggedM4a({
+      title: '2026-11-15 15.16.03',
+      comment: '1. cititoarea',
+      artist: 'Bogdan',
+      mdatBytes: 4096,
+    });
+    const ch2M4a = buildTaggedM4a({
+      title: '2026-11-15 21.34.10',
+      comment: '2. pălăria și lipiciul',
+      artist: 'Bogdan',
+      mdatBytes: 128 * 1024,
+    });
+
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>).google = {
+        accounts: {
+          oauth2: {
+            initTokenClient: (cfg: {
+              callback: (resp: {
+                access_token: string;
+                expires_in: number;
+                scope: string;
+              }) => void;
+            }) => ({
+              requestAccessToken: () => {
+                cfg.callback({
+                  access_token: 'e2e-rescan-tags-token',
+                  expires_in: 3600,
+                  scope: 'https://www.googleapis.com/auth/drive',
+                });
+              },
+            }),
+            revoke: () => {},
+          },
+        },
+      };
+    });
+
+    await page.route('https://accounts.google.com/**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: '// mocked GSI',
+      }),
+    );
+
+    const folderId = 'matilda-e2e-folder';
+    const metaId = 'matilda-e2e-meta';
+    let manifestJson = JSON.stringify({
+      schemaVersion: 1,
+      id: 'book-matilda-e2e',
+      title: 'Matilda Drive',
+      author: 'Roald Dahl',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: '#3D6352',
+      createdAt: 1000,
+      updatedAt: 2000,
+      recordings: [
+        {
+          id: 'rec-e2e-1',
+          name: 'Cititoarea',
+          notes: '',
+          recordedBy: 'Bogdan',
+          orderIndex: 0,
+          durationMs: 5000,
+          mimeType: 'audio/mp4',
+          extension: 'm4a',
+          sampleRate: 44100,
+          channels: 1,
+          fileSizeBytes: ch1M4a.byteLength,
+          peaks: [0.3],
+          driveFileId: 'drive-e2e-ch1',
+          driveFileName: '01 - Cititoarea.m4a',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+        {
+          id: 'rec-e2e-3',
+          name: 'Lavender',
+          notes: '',
+          recordedBy: 'Bogdan',
+          orderIndex: 1,
+          durationMs: 4000,
+          mimeType: 'audio/mp4',
+          extension: 'm4a',
+          sampleRate: 44100,
+          channels: 1,
+          fileSizeBytes: 8000,
+          peaks: [0.2],
+          driveFileId: 'drive-e2e-lav',
+          driveFileName: '02 - Lavender.m4a',
+          createdAt: 1200,
+          updatedAt: 1200,
+        },
+      ],
+    });
+
+    let rangeRequestsForCh2 = 0;
+
+    await page.route('https://www.googleapis.com/**', async (route) => {
+      const req = route.request();
+      const url = req.url();
+      const method = req.method();
+
+      if (url.includes('/drive/v3/about')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            user: {
+              displayName: 'Bogdan',
+              emailAddress: 'bogdan@example.com',
+            },
+          }),
+        });
+      }
+
+      if (url.includes('uploadType=multipart')) {
+        const raw = req.postData() || '';
+        const boundary = raw.split('\r\n')[0].trim();
+        const parts = raw
+          .split(boundary)
+          .map((p) => p.trim())
+          .filter((p) => p && p !== '--');
+        const payloadPart = parts[1] || '';
+        const splitIdx = payloadPart.indexOf('\r\n\r\n');
+        if (splitIdx >= 0) {
+          manifestJson = payloadPart.slice(splitIdx + 4);
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: metaId,
+            name: 'project.json',
+            mimeType: 'application/json',
+          }),
+        });
+      }
+
+      if (
+        method === 'GET' &&
+        decodeURIComponent(url).includes("name = 'StoryTape Audiobooks'")
+      ) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: 'root-e2e-tags',
+                name: 'StoryTape Audiobooks',
+                mimeType: 'application/vnd.google-apps.folder',
+                ownedByMe: true,
+              },
+            ],
+          }),
+        });
+      }
+
+      if (url.includes('/drive/v3/files/root-e2e-tags?')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'root-e2e-tags',
+            name: 'StoryTape Audiobooks',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false,
+            ownedByMe: true,
+            capabilities: { canAddChildren: true, canEdit: true },
+          }),
+        });
+      }
+
+      if (url.includes('root-e2e-tags') && url.includes('in+parents')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: folderId,
+                name: 'Matilda Drive',
+                mimeType: 'application/vnd.google-apps.folder',
+                ownedByMe: true,
+                capabilities: { canAddChildren: true, canEdit: true },
+              },
+            ],
+          }),
+        });
+      }
+
+      if (url.includes(`/drive/v3/files/${folderId}?`)) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: folderId,
+            name: 'Matilda Drive',
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false,
+            ownedByMe: true,
+            capabilities: { canAddChildren: true, canEdit: true },
+          }),
+        });
+      }
+
+      if (url.includes(folderId) && url.includes('in+parents')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              { id: metaId, name: 'project.json', mimeType: 'application/json' },
+              {
+                id: 'drive-e2e-ch1',
+                name: '01 - Cititoarea.m4a',
+                mimeType: 'audio/mp4',
+                size: String(ch1M4a.byteLength),
+                md5Checksum: 'e2e-md5-ch1',
+              },
+              {
+                id: 'drive-e2e-lav',
+                name: '02 - Lavender.m4a',
+                mimeType: 'audio/mp4',
+                size: '8000',
+                md5Checksum: 'e2e-md5-lav',
+              },
+              // Exact duplicate of ch1 under raw timestamp name -> MUST BE SKIPPED!
+              {
+                id: 'drive-e2e-ch1-dup',
+                name: '2026-11-15 15.16.03.m4a',
+                mimeType: 'audio/mp4',
+                size: String(ch1M4a.byteLength),
+                md5Checksum: 'e2e-md5-ch1',
+              },
+              // New chapter #2 under raw timestamp name -> MUST resolve title & insert at #2!
+              {
+                id: 'drive-e2e-ch2-raw',
+                name: '2026-11-15 21.34.10.m4a',
+                mimeType: 'audio/mp4',
+                size: String(ch2M4a.byteLength),
+                md5Checksum: 'e2e-md5-ch2',
+              },
+            ],
+          }),
+        });
+      }
+
+      if (url.includes(`/drive/v3/files/${metaId}?alt=media`)) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: manifestJson,
+        });
+      }
+
+      if (url.includes('/drive/v3/files/drive-e2e-ch2-raw?alt=media')) {
+        rangeRequestsForCh2 += 1;
+        const rangeHdr = req.headers()['range'] || '';
+        const m = rangeHdr.match(/bytes=(\d+)-(\d+)/);
+        if (m) {
+          const start = Number(m[1]);
+          const end = Math.min(ch2M4a.byteLength - 1, Number(m[2]));
+          return route.fulfill({
+            status: 206,
+            contentType: 'audio/mp4',
+            headers: {
+              'Content-Range': `bytes ${start}-${end}/${ch2M4a.byteLength}`,
+            },
+            body: ch2M4a.subarray(start, end + 1),
+          });
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: 'audio/mp4',
+          body: ch2M4a,
+        });
+      }
+
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ files: [] }),
+      });
+    });
+
+    await page.goto('./');
+
+    // Connect Google Drive -> pulls Matilda Drive (with Cititoarea + Lavender)
+    await page.locator('#open-settings-btn').click();
+    await page.getByTestId('settings-tab-drive').click();
+    await page.getByRole('button', { name: 'Connect Google Drive' }).click();
+    await expect(page.getByText('bogdan@example.com')).toBeVisible();
+    await page.getByLabel('Close settings').click();
+
+    await page.getByRole('button', { name: /Matilda Drive/i }).click();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Lavender',
+    ]);
+
+    // Tap Rescan -> skips duplicate ch1, resolves "Pălăria și lipiciul" via Range, inserts at #2!
+    await page.locator('#rescan-drive-btn').click();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Pălăria și lipiciul',
+      'Lavender',
+    ]);
+    expect(rangeRequestsForCh2).toBeGreaterThanOrEqual(1);
+    expect(rangeRequestsForCh2).toBeLessThanOrEqual(2);
+
+    // Reload -> clean 3-chapter order persists with zero duplicates
+    await page.reload();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Cititoarea',
+      'Pălăria și lipiciul',
+      'Lavender',
+    ]);
+  });
 });

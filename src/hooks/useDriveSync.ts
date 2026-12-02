@@ -310,6 +310,18 @@ export function useDriveSync({
               `added ${res.addedChapters} ${res.addedChapters === 1 ? 'chapter' : 'chapters'}`,
             );
           }
+          if ((res.updatedMetadata ?? 0) > 0) {
+            const n = res.updatedMetadata!;
+            parts.push(
+              `updated ${n} chapter ${n === 1 ? 'title' : 'titles'}`,
+            );
+          }
+          if ((res.removedDuplicates ?? 0) > 0) {
+            const n = res.removedDuplicates!;
+            parts.push(
+              `removed ${n} ${n === 1 ? 'duplicate' : 'duplicates'}`,
+            );
+          }
           if (res.removedOrphans > 0) {
             parts.push(
               `removed ${res.removedOrphans} deleted ${res.removedOrphans === 1 ? 'entry' : 'entries'}`,
