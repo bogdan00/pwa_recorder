@@ -96,6 +96,20 @@ export interface GoogleAuthState {
   lastError: string | null;
 }
 
+/**
+ * Single source of truth for whether Google Drive operations can run without
+ * forcing an interactive OAuth popup (either an active token is present or the
+ * Cloud Run broker can silently mint a fresh access token on demand).
+ */
+export function isDriveUsable(
+  state: Pick<GoogleAuthState, 'status' | 'hasPersistentRefresh'>,
+): boolean {
+  return (
+    state.status === 'connected' ||
+    (state.status === 'expired' && Boolean(state.hasPersistentRefresh))
+  );
+}
+
 function normalizeBrokerUrl(raw?: string | null): string {
   if (!raw) return '';
   return raw.trim().replace(/\/+$/, '');

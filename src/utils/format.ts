@@ -126,3 +126,19 @@ export function formatBookNarrators(
   return `${narrators.slice(0, -1).join(', ')} & ${narrators[narrators.length - 1]}`;
 }
 
+/**
+ * Single canonical narrator label resolver shared across ProjectDetailView,
+ * Audiobook Player / Media Session, and Yoto metadata export.
+ */
+export function resolveBookNarratorLabel(
+  project: { narrator?: string } | null | undefined,
+  recordings: ReadonlyArray<{ recordedBy?: string }>,
+  activeRecording?: { recordedBy?: string } | null,
+): string {
+  const active = activeRecording?.recordedBy?.trim();
+  if (active) return active;
+  const derived = formatBookNarrators(recordings);
+  if (derived) return derived;
+  return project?.narrator?.trim() || '';
+}
+

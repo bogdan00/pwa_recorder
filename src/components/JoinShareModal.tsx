@@ -147,7 +147,12 @@ export const JoinShareModal: React.FC<JoinShareModalProps> = ({
 
   const handleOpenPicker = async () => {
     if (busy) return;
-    const token = googleAuth.getAccessToken();
+    let token: string | null = null;
+    try {
+      token = await googleAuth.ensureValidAccessToken();
+    } catch {
+      token = null;
+    }
     if (!token) {
       onToast('Reconnect Google Drive first to pick the shared folder');
       onConnectDrive();

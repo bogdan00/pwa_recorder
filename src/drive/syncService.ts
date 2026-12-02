@@ -12,6 +12,7 @@ import type {
   ShareAccessRole,
 } from '../types/models';
 import {
+  deleteProjectCover,
   deleteRecording,
   getProject,
   getProjectCover,
@@ -51,7 +52,6 @@ import {
   inspectImportedAudioFile,
 } from '../audio/audioImporter';
 import {
-  buildInsertedChapterOrder,
   createCachedRangeByteSliceSource,
   extractAudioMetadataFromBlob,
   extractAudioMetadataFromSource,
@@ -60,7 +60,14 @@ import {
   type ResolvedImportedChapterMeta,
   type TrackedChapterSlot,
 } from '../audio/audioMetadata';
-import { normalizeAudioBlobType } from '../player/playbackBlob';
+import {
+  dedupeExistingChapters,
+  findAdoptableDriveFile,
+  planChapterIngestion,
+  type ExistingChapterSlot,
+  type IncomingChapterCandidate,
+} from '../audio/chapterIngestion';
+import { preparePlayableAudioBlob } from '../player/playbackBlob';
 
 export interface SyncProgressUpdate {
   phase: 'connecting' | 'pushing' | 'pulling' | 'done';
@@ -137,22 +144,36 @@ async function ensureRootFolder(
   };
 }
 
-async function ensureProjectFolder(
+/**
+ * Resolves a book's verified Google Drive folder (enforcing ADR-05 Invariant #6):
+ * never binds an unlinked book to a same-named Drive folder whose `project.json`
+ * belongs to a different `project.id`.
+ */
+async function resolveVerifiedBookFolder(
   client: DriveClient,
   project: BookProject,
   rootFolderId: string,
-): Promise<string> {
+  options: {
+    createIfMissing: boolean;
+    renameIfDiverged?: boolean;
+    checkExistingDriveFolderId?: boolean;
+  },
+): Promise<{ folder: DriveFileSummary | null; existingMetaFileId?: string }> {
   const safeFolderName = sanitizeFileName(project.title, 'Untitled Book');
-  if (project.driveFolderId) {
+
+  if (options.checkExistingDriveFolderId !== false && project.driveFolderId) {
     const existing = await client.verifyFileExists(project.driveFolderId);
     if (existing) {
-      const role = resolveAccessRole(existing, project.accessRole ?? 'owner');
-      if (role !== 'reader' && existing.name !== safeFolderName) {
-        await client.renameFile(existing.id, safeFolderName).catch(() => {});
+      if (options.renameIfDiverged) {
+        const role = resolveAccessRole(existing, project.accessRole ?? 'owner');
+        if (role !== 'reader' && existing.name !== safeFolderName) {
+          await client.renameFile(existing.id, safeFolderName).catch(() => {});
+        }
       }
-      return existing.id;
+      return { folder: existing };
     }
   }
+
   const candidate = await client.findFolderByName(safeFolderName, rootFolderId);
   if (candidate) {
     const candidateChildren = await client.listFolderChildren(candidate.id);
@@ -166,17 +187,42 @@ async function ensureProjectFolder(
             candidateMetaFile.id,
           );
         if (candidateMeta?.id === project.id) {
-          return candidate.id;
+          return {
+            folder: candidate,
+            existingMetaFileId: candidateMetaFile.id,
+          };
         }
       } catch {
-        // Unreadable manifest — create a fresh distinct folder below
+        // Unreadable manifest — do not hijack this folder
       }
     } else if (candidateChildren.length === 0) {
-      return candidate.id;
+      return { folder: candidate };
     }
   }
+
+  if (!options.createIfMissing) {
+    return { folder: null };
+  }
   const folder = await client.createFolder(safeFolderName, rootFolderId);
-  return folder.id;
+  return { folder };
+}
+
+async function ensureProjectFolder(
+  client: DriveClient,
+  project: BookProject,
+  rootFolderId: string,
+): Promise<string> {
+  const { folder } = await resolveVerifiedBookFolder(
+    client,
+    project,
+    rootFolderId,
+    {
+      createIfMissing: true,
+      renameIfDiverged: true,
+      checkExistingDriveFolderId: true,
+    },
+  );
+  return folder!.id;
 }
 
 export function mergeDeletedIds(a?: string[], b?: string[]): string[] {
@@ -320,7 +366,11 @@ export async function pullSingleBookFolderFromDrive(
     defaultRole?: ShareAccessRole;
     mergedRedirects?: Readonly<Record<string, BookMergeRedirect>>;
   },
-): Promise<{ projectId: string | null; updated: boolean }> {
+): Promise<{
+  projectId: string | null;
+  updated: boolean;
+  folderFiles?: DriveFileSummary[];
+}> {
   const files = await client.listFolderChildren(folder.id);
   const metaFile = files.find((f) => f.name === PROJECT_METADATA_FILENAME);
   if (!metaFile) {
@@ -329,7 +379,7 @@ export async function pullSingleBookFolderFromDrive(
       folderName: folder.name,
       childCount: files.length,
     });
-    return { projectId: null, updated: false };
+    return { projectId: null, updated: false, folderFiles: files };
   }
 
   let remoteMeta: DriveProjectMetadataFile;
@@ -343,7 +393,7 @@ export async function pullSingleBookFolderFromDrive(
       metaFileId: metaFile.id,
       error: err instanceof Error ? err.message : String(err),
     });
-    return { projectId: null, updated: false };
+    return { projectId: null, updated: false, folderFiles: files };
   }
 
   if (!remoteMeta?.id || !remoteMeta?.title) {
@@ -351,7 +401,7 @@ export async function pullSingleBookFolderFromDrive(
       folderId: folder.id,
       metaFileId: metaFile.id,
     });
-    return { projectId: null, updated: false };
+    return { projectId: null, updated: false, folderFiles: files };
   }
 
   if (
@@ -367,13 +417,19 @@ export async function pullSingleBookFolderFromDrive(
         options.mergedRedirects,
       ),
     });
-    return { projectId: null, updated: false };
+    return { projectId: null, updated: false, folderFiles: files };
   }
 
   const existingLocal = await getProject(remoteMeta.id);
-  const coverFile = files.find(
-    (f) => f.name === (remoteMeta.coverFileName || COVER_FILENAME),
-  );
+  const coverFile =
+    files.find(
+      (f) => f.name === (remoteMeta.coverFileName || COVER_FILENAME),
+    ) ??
+    files.find(
+      (f) =>
+        f.mimeType !== FOLDER_MIME &&
+        RESCAN_COVER_NAMES.has(f.name.trim().toLowerCase()),
+    );
 
   const detectedRole = resolveAccessRole(
     folder,
@@ -391,32 +447,61 @@ export async function pullSingleBookFolderFromDrive(
   const shouldTakeRemoteBookMeta =
     !existingLocal || shouldPreferRemoteBookMeta(existingLocal, remoteMeta);
 
-  let hasCover = existingLocal?.hasCover ?? Boolean(coverFile);
+  const remoteCoverTs = remoteMeta.coverUpdatedAt ?? 0;
+  const localCoverTs = existingLocal?.coverUpdatedAt ?? 0;
+  const remoteHasCover = Boolean(
+    coverFile && (remoteMeta.coverFileName || remoteCoverTs === 0),
+  );
+  const localExplicitlyRemovedCover = Boolean(
+    existingLocal && !existingLocal.hasCover && localCoverTs > 0,
+  );
+
+  let hasCover = existingLocal?.hasCover ?? remoteHasCover;
   let coverMimeType = existingLocal?.coverMimeType ?? remoteMeta.coverMimeType;
   let coverUpdatedAt = existingLocal?.coverUpdatedAt ?? remoteMeta.coverUpdatedAt;
+  let driveCoverFileId = coverFile?.id ?? existingLocal?.driveCoverFileId;
+  let coverReconciled = false;
 
-  if (coverFile) {
-    const remoteCoverTs = remoteMeta.coverUpdatedAt ?? 0;
-    const localCoverTs = existingLocal?.coverUpdatedAt ?? 0;
-    const needsCoverDownload =
-      !existingLocal?.hasCover ||
+  if (remoteHasCover && coverFile) {
+    // Download remote cover ONLY if remote is strictly newer, or if local has never
+    // explicitly removed the cover (preventing cover-removal resurrection on pull!).
+    const remoteWinsCover =
+      !existingLocal ||
       remoteCoverTs > localCoverTs ||
       (remoteCoverTs === localCoverTs &&
-        coverFile.id > (existingLocal.driveCoverFileId ?? ''));
-    if (needsCoverDownload) {
+        !localExplicitlyRemovedCover &&
+        (!existingLocal.hasCover ||
+          coverFile.id > (existingLocal.driveCoverFileId ?? '')));
+
+    if (remoteWinsCover) {
       try {
         const coverBlob = await client.downloadFileBlob(coverFile.id);
         await putProjectCover(remoteMeta.id, coverBlob);
         hasCover = true;
-        coverMimeType = remoteMeta.coverMimeType || coverBlob.type || 'image/jpeg';
+        coverMimeType =
+          remoteMeta.coverMimeType || coverFile.mimeType || coverBlob.type || 'image/jpeg';
         coverUpdatedAt = remoteMeta.coverUpdatedAt ?? Date.now();
+        driveCoverFileId = coverFile.id;
+        coverReconciled = true;
       } catch {
         hasCover = existingLocal?.hasCover ?? false;
       }
     }
+  } else if (
+    !remoteHasCover &&
+    existingLocal?.hasCover &&
+    remoteCoverTs > localCoverTs
+  ) {
+    // Remote explicitly removed the cover with a newer LWW timestamp
+    await deleteProjectCover(remoteMeta.id);
+    hasCover = false;
+    coverMimeType = undefined;
+    coverUpdatedAt = remoteCoverTs;
+    driveCoverFileId = undefined;
+    coverReconciled = true;
   }
 
-  let didUpdate = false;
+  let didUpdate = coverReconciled;
   if (shouldTakeRemoteBookMeta) {
     const mergedProject: BookProject = {
       ...(existingLocal ?? {}),
@@ -434,7 +519,7 @@ export async function pullSingleBookFolderFromDrive(
       coverUpdatedAt,
       driveFolderId: folder.id,
       driveMetadataFileId: metaFile.id,
-      driveCoverFileId: coverFile?.id ?? existingLocal?.driveCoverFileId,
+      driveCoverFileId,
       isShared,
       accessRole: detectedRole,
       importedFrom: remoteMeta.importedFrom,
@@ -449,12 +534,16 @@ export async function pullSingleBookFolderFromDrive(
     await putProject(mergedProject);
     didUpdate = true;
   } else if (existingLocal) {
-    // Keep local newer metadata, but always refresh Drive IDs, sharing role, and merged tombstones
+    // Keep local newer metadata, while persisting reconciled cover state, Drive IDs,
+    // sharing role, and merged tombstones.
     await putProject({
       ...existingLocal,
+      hasCover,
+      coverMimeType,
+      coverUpdatedAt,
       driveFolderId: folder.id,
       driveMetadataFileId: metaFile.id,
-      driveCoverFileId: coverFile?.id ?? existingLocal.driveCoverFileId,
+      driveCoverFileId,
       isShared,
       accessRole: detectedRole,
       deletedRecordingIds: mergedDeletedIds.length ? mergedDeletedIds : undefined,
@@ -533,7 +622,7 @@ export async function pullSingleBookFolderFromDrive(
     }
   }
 
-  return { projectId: remoteMeta.id, updated: didUpdate };
+  return { projectId: remoteMeta.id, updated: didUpdate, folderFiles: files };
 }
 
 export async function pushProjectToDrive(
@@ -559,6 +648,7 @@ export async function pushProjectToDrive(
 
   // Pull & merge remote metadata first if this folder already exists on Drive,
   // preventing concurrent multi-narrator overwrites!
+  let folderFiles: DriveFileSummary[] = [];
   const existingFolderSummary = await client.verifyFileExists(folderId);
   if (existingFolderSummary) {
     const latestRole = resolveAccessRole(
@@ -575,10 +665,15 @@ export async function pushProjectToDrive(
       });
       return { pushedRecordings: 0, skippedReadOnly: true };
     }
-    await pullSingleBookFolderFromDrive(client, existingFolderSummary, {
-      isShared: project.isShared,
-      defaultRole: latestRole,
-    });
+    const pullRes = await pullSingleBookFolderFromDrive(
+      client,
+      existingFolderSummary,
+      {
+        isShared: project.isShared,
+        defaultRole: latestRole,
+      },
+    );
+    folderFiles = pullRes.folderFiles ?? [];
   }
 
   const freshProject = (await getProject(projectId)) ?? project;
@@ -590,7 +685,7 @@ export async function pushProjectToDrive(
   };
   await putProject(updatedProject);
 
-  // 1. Upload or update cover image if present locally
+  // 1. Upload/update cover image if present locally, or trash stale remote cover if removed
   if (updatedProject.hasCover) {
     const coverBlob = await getProjectCover(updatedProject.id);
     if (coverBlob) {
@@ -607,11 +702,43 @@ export async function pushProjectToDrive(
         driveCoverFileId: coverSummary.id,
       };
     }
+  } else {
+    const remoteCoverIds = new Set<string>();
+    if (updatedProject.driveCoverFileId) {
+      remoteCoverIds.add(updatedProject.driveCoverFileId);
+    }
+    for (const f of folderFiles) {
+      if (
+        f.mimeType !== FOLDER_MIME &&
+        RESCAN_COVER_NAMES.has(f.name.trim().toLowerCase())
+      ) {
+        remoteCoverIds.add(f.id);
+      }
+    }
+    for (const coverId of remoteCoverIds) {
+      await client.trashFile(coverId).catch(() => {});
+    }
+    if (updatedProject.driveCoverFileId) {
+      updatedProject = {
+        ...updatedProject,
+        driveCoverFileId: undefined,
+      };
+    }
   }
 
-  // 2. Upload any local/pending recordings (or server-side copy chapters merged from another book)
-  //    & keep Drive filenames in sync with order/title
+  // 2. Upload any local/pending recordings (or adopt byte-identical untracked Drive files,
+  //    or server-side copy chapters merged from another book) & keep Drive filenames neat
   const recordings = await listProjectRecordings(updatedProject.id);
+  const trackedDriveIds = new Set<string>(
+    recordings.map((r) => r.driveFileId).filter((id): id is string => Boolean(id)),
+  );
+  const adoptableCandidates = folderFiles.filter(
+    (f) =>
+      f.mimeType !== FOLDER_MIME &&
+      f.name !== PROJECT_METADATA_FILENAME &&
+      (!updatedProject.driveCoverFileId || f.id !== updatedProject.driveCoverFileId) &&
+      !RESCAN_COVER_NAMES.has(f.name.trim().toLowerCase()),
+  );
   const updatedRecordings: Recording[] = [];
   let pushedRecordings = 0;
 
@@ -661,6 +788,7 @@ export async function pushProjectToDrive(
       }
 
       if (copiedSummary) {
+        trackedDriveIds.add(copiedSummary.id);
         rec = {
           ...rec,
           driveFileId: copiedSummary.id,
@@ -680,38 +808,78 @@ export async function pushProjectToDrive(
     ) {
       const blob = await getRecordingBlob(rec.id);
       if (blob) {
-        onProgress?.({
-          phase: 'pushing',
-          message: `Uploading "${rec.name}"…`,
-          current: i + 1,
-          total: recordings.length,
-        });
+        // Unified ingestion invariant: if an untracked byte-identical file already
+        // sits in this Drive folder (e.g., user dropped raw file in Drive AND imported
+        // it via UI), adopt & rename it in-place instead of uploading a duplicate binary!
+        const adoptedFile = !rec.driveFileId
+          ? await findAdoptableDriveFile(
+              adoptableCandidates,
+              trackedDriveIds,
+              blob,
+            )
+          : null;
 
-        await putRecording({ ...rec, syncStatus: 'uploading', syncError: undefined });
-
-        try {
-          const uploaded = await client.uploadBinaryResumable(
-            desiredName,
-            rec.mimeType,
-            folderId,
-            blob,
-            undefined,
-            rec.driveFileId,
-          );
+        if (adoptedFile) {
+          if (adoptedFile.name !== desiredName) {
+            await client.renameFile(adoptedFile.id, desiredName).catch(() => {});
+          }
+          trackedDriveIds.add(adoptedFile.id);
           rec = {
             ...rec,
-            driveFileId: uploaded.id,
+            driveFileId: adoptedFile.id,
             driveFileName: desiredName,
             syncStatus: 'synced',
             syncError: undefined,
           };
           await putRecording(rec);
-          pushedRecordings += 1;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Upload failed';
-          rec = { ...rec, syncStatus: 'error', syncError: msg };
-          await putRecording(rec);
-          throw err;
+          recordSyncDebugEvent('sync', 'adopted_existing_drive_file', {
+            projectId: updatedProject.id,
+            recordingId: rec.id,
+            driveFileId: adoptedFile.id,
+            originalName: adoptedFile.name,
+            renamedTo: desiredName,
+          });
+        } else {
+          onProgress?.({
+            phase: 'pushing',
+            message: `Uploading "${rec.name}"…`,
+            current: i + 1,
+            total: recordings.length,
+          });
+
+          await putRecording({ ...rec, syncStatus: 'uploading', syncError: undefined });
+
+          try {
+            const prepared = await preparePlayableAudioBlob(blob, rec);
+            const uploadBlob = prepared.blob;
+            if (prepared.repaired) {
+              await putRecordingBlob(rec.id, uploadBlob).catch(() => {});
+            }
+            const uploaded = await client.uploadBinaryResumable(
+              desiredName,
+              uploadBlob.type || rec.mimeType,
+              folderId,
+              uploadBlob,
+              undefined,
+              rec.driveFileId,
+            );
+            trackedDriveIds.add(uploaded.id);
+            rec = {
+              ...rec,
+              driveFileId: uploaded.id,
+              driveFileName: desiredName,
+              fileSizeBytes: uploadBlob.size || rec.fileSizeBytes,
+              syncStatus: 'synced',
+              syncError: undefined,
+            };
+            await putRecording(rec);
+            pushedRecordings += 1;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Upload failed';
+            rec = { ...rec, syncStatus: 'error', syncError: msg };
+            await putRecording(rec);
+            throw err;
+          }
         }
       }
     } else if (rec.driveFileId && rec.driveFileName !== desiredName) {
@@ -1675,38 +1843,21 @@ export async function shareLocalBooksIntoSharedLibrary(
           }
         }
 
-        const safeFolderName = sanitizeFileName(project.title, 'Untitled Book');
         onProgress?.({
           phase: 'pushing',
           message: `Sharing "${project.title}"…`,
         });
 
-        let destFolder: DriveFileSummary | null = null;
-        const candidate = await client.findFolderByName(safeFolderName, root.id);
-        if (candidate) {
-          const candidateChildren = await client.listFolderChildren(candidate.id);
-          const candidateMetaFile = candidateChildren.find(
-            (f) => f.name === PROJECT_METADATA_FILENAME,
-          );
-          if (candidateMetaFile) {
-            try {
-              const candidateMeta =
-                await client.downloadJsonFile<DriveProjectMetadataFile>(
-                  candidateMetaFile.id,
-                );
-              if (candidateMeta?.id === project.id) {
-                destFolder = candidate;
-              }
-            } catch {
-              // Ignore unreadable manifest and create a fresh folder
-            }
-          } else if (candidateChildren.length === 0) {
-            destFolder = candidate;
-          }
-        }
-        if (!destFolder) {
-          destFolder = await client.createFolder(safeFolderName, root.id);
-        }
+        const resolvedDest = await resolveVerifiedBookFolder(
+          client,
+          project,
+          root.id,
+          {
+            createIfMissing: true,
+            checkExistingDriveFolderId: false,
+          },
+        );
+        const destFolder = resolvedDest.folder!;
 
         // 1. Copy or upload cover image into the shared book subfolder
         let nextDriveCoverFileId: string | undefined;
@@ -1760,14 +1911,17 @@ export async function shareLocalBooksIntoSharedLibrary(
           });
 
           let newFile: DriveFileSummary | null = null;
-          if (
-            rec.driveFileId &&
+          const copySourceFileId =
+            rec.pendingDriveCopyFromFileId ||
+            (rec.driveFileId &&
             (rec.syncStatus === 'synced' || rec.syncStatus === 'cloud_only')
-          ) {
+              ? rec.driveFileId
+              : undefined);
+          if (copySourceFileId) {
             try {
               newFile = await copyDriveFileWithFallback(
                 client,
-                rec.driveFileId,
+                copySourceFileId,
                 desiredName,
                 rec.mimeType,
                 destFolder.id,
@@ -1779,11 +1933,16 @@ export async function shareLocalBooksIntoSharedLibrary(
 
           const localBlob = await getRecordingBlob(rec.id);
           if (!newFile && localBlob) {
+            const prepared = await preparePlayableAudioBlob(localBlob, rec);
+            const uploadBlob = prepared.blob;
+            if (prepared.repaired) {
+              await putRecordingBlob(rec.id, uploadBlob).catch(() => {});
+            }
             newFile = await client.uploadBinaryResumable(
               desiredName,
-              rec.mimeType,
+              uploadBlob.type || rec.mimeType,
               destFolder.id,
-              localBlob,
+              uploadBlob,
             );
           }
 
@@ -1792,6 +1951,7 @@ export async function shareLocalBooksIntoSharedLibrary(
               ...rec,
               driveFileId: newFile.id,
               driveFileName: desiredName,
+              pendingDriveCopyFromFileId: undefined,
               syncStatus: localBlob ? 'synced' : 'cloud_only',
               syncError: undefined,
             };
@@ -1803,7 +1963,7 @@ export async function shareLocalBooksIntoSharedLibrary(
           }
         }
 
-        // 3. Write a fresh project.json manifest inside the shared subfolder
+        // 3. Write/update project.json manifest inside the shared subfolder
         const now = Date.now();
         let updatedProject: BookProject = {
           ...project,
@@ -1821,6 +1981,7 @@ export async function shareLocalBooksIntoSharedLibrary(
           PROJECT_METADATA_FILENAME,
           destFolder.id,
           manifest,
+          resolvedDest.existingMetaFileId,
         );
 
         updatedProject = {
@@ -2037,15 +2198,23 @@ export async function syncMergedBookWithDrive(
       return { rootFolderId: root.id, pushedRecordings: 0 };
     }
 
+    const rootChildren = await client.listFolderChildren(root.id);
+    const libraryManifest = await pullAndJoinLibraryManifest(client, rootChildren);
+    await applyBookMergeRedirectsLocally(libraryManifest.redirects, {
+      hasLinkedDrive: true,
+    });
+    const canonicalProjectId = resolveCanonicalProjectId(
+      primaryProjectId,
+      libraryManifest.redirects,
+    );
+
     const { pushedRecordings } = await pushProjectToDrive(
       client,
-      primaryProjectId,
+      canonicalProjectId,
       root.id,
       onProgress,
     );
 
-    const rootChildren = await client.listFolderChildren(root.id);
-    const libraryManifest = await pullAndJoinLibraryManifest(client, rootChildren);
     await finalizeBookMergesOnDrive(client, root.id, root.role, libraryManifest);
 
     onProgress?.({ phase: 'done', message: 'Merged book synced to Google Drive.' });
@@ -2065,8 +2234,54 @@ export async function syncSingleProjectWithDrive(
   sourceUnavailable?: boolean;
 }> {
   return withAuthorizedClient(clientOverride, async (client) => {
-    const project = await getProject(projectId);
+    let targetProjectId = projectId;
+    let project = await getProject(targetProjectId);
     const root = await ensureRootFolder(client, settings);
+
+    // Enforce library.json book-merge redirects even on single-book Sync so a stale
+    // device never resurrects an absorbed book's trashed Drive folder (ADR-05 #7).
+    try {
+      const rootChildren = await client.listFolderChildren(root.id);
+      const libraryManifest = await pullAndJoinLibraryManifest(client, rootChildren);
+      const canonicalId = resolveCanonicalProjectId(
+        targetProjectId,
+        libraryManifest.redirects,
+      );
+      if (canonicalId !== targetProjectId) {
+        if (!(await getProject(canonicalId))) {
+          const subfolders = rootChildren.filter(
+            (f) => f.mimeType === FOLDER_MIME,
+          );
+          for (const sub of subfolders) {
+            const pulled = await pullSingleBookFolderFromDrive(client, sub, {
+              isShared: settings.driveLibraryMode === 'shared',
+              defaultRole: root.role,
+              mergedRedirects: libraryManifest.redirects,
+            });
+            if (pulled.projectId === canonicalId) break;
+          }
+        }
+        await applyBookMergeRedirectsLocally(libraryManifest.redirects, {
+          hasLinkedDrive: true,
+        });
+        targetProjectId = canonicalId;
+        project = await getProject(targetProjectId);
+      }
+    } catch {
+      // Fall back to local redirects if root listing isn't reachable
+      const localRedirects = redirectListToMap(await listBookMergeRedirects());
+      const canonicalId = resolveCanonicalProjectId(
+        targetProjectId,
+        localRedirects,
+      );
+      if (canonicalId !== targetProjectId) {
+        await applyBookMergeRedirectsLocally(localRedirects, {
+          hasLinkedDrive: true,
+        });
+        targetProjectId = canonicalId;
+        project = await getProject(targetProjectId);
+      }
+    }
 
     if (project?.accessRole === 'reader' && project.driveFolderId) {
       const folder = await client.verifyFileExists(project.driveFolderId);
@@ -2116,7 +2331,7 @@ export async function syncSingleProjectWithDrive(
 
     const { pushedRecordings } = await pushProjectToDrive(
       client,
-      projectId,
+      targetProjectId,
       root.id,
       onProgress,
     );
@@ -2229,26 +2444,6 @@ const RESCAN_COVER_NAMES = new Set([
   'cover.webp',
 ]);
 
-function normalizeChapterTitleForDedup(raw: string | undefined | null): string {
-  if (!raw) return '';
-  return raw
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-}
-
-function makeTitleSizeKey(
-  title: string | undefined | null,
-  fileSizeBytes: number,
-): string | null {
-  if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) return null;
-  const norm = normalizeChapterTitleForDedup(title);
-  if (!norm) return null;
-  return `${norm}::${Math.floor(fileSizeBytes)}`;
-}
-
 async function probeDriveAudioMetadata(
   client: DriveClient,
   fileId: string,
@@ -2275,31 +2470,16 @@ async function probeDriveAudioMetadata(
   );
 }
 
-function compareRecordingAuthority(a: Recording, b: Recording): number {
-  const aLocal = a.syncStatus !== 'cloud_only' ? 1 : 0;
-  const bLocal = b.syncStatus !== 'cloud_only' ? 1 : 0;
-  if (aLocal !== bLocal) return bLocal - aLocal;
-
-  const aNamed = !isGenericRecorderTitle(a.name) ? 1 : 0;
-  const bNamed = !isGenericRecorderTitle(b.name) ? 1 : 0;
-  if (aNamed !== bNamed) return bNamed - aNamed;
-
-  const aHydrated = a.durationMs > 0 || a.peaks.length > 0 ? 1 : 0;
-  const bHydrated = b.durationMs > 0 || b.peaks.length > 0 ? 1 : 0;
-  if (aHydrated !== bHydrated) return bHydrated - aHydrated;
-
-  return a.orderIndex - b.orderIndex;
-}
-
 /**
  * Rescans a book's Google Drive directory for audio files dropped directly into Drive
- * (outside StoryTape), reads embedded container metadata via lightweight HTTP `Range`
- * byte slices, deduplicates against already-tracked chapters (by `md5Checksum` and
- * resolved title + byte size), self-heals existing `cloud_only` generic/duplicate
- * entries, inserts tracked chapters at their natural 1-based slot, cleans up orphaned
- * `cloud_only` chapters whose Drive files were deleted, optionally picks up a cover
- * image, and updates `project.json` so all devices stay in sync without re-uploading
- * any discovered audio files.
+ * (outside StoryTape) using the unified `chapterIngestion` pipeline: reads embedded
+ * container metadata via lightweight HTTP `Range` byte slices, deduplicates against
+ * already-tracked chapters (by `md5Checksum` and resolved title + byte size),
+ * self-heals existing `cloud_only` generic/duplicate entries, inserts tracked
+ * chapters at their natural 1-based slot, cleans up orphaned `cloud_only` chapters
+ * whose Drive files were deleted, optionally picks up a cover image, and updates
+ * `project.json` so all devices stay in sync without re-uploading any discovered
+ * audio files.
  */
 export async function rescanBookDriveFolder(
   projectId: string,
@@ -2324,14 +2504,15 @@ export async function rescanBookDriveFolder(
   return withAuthorizedClient(clientOverride, async (client) => {
     const root = await ensureRootFolder(client, settings);
 
-    let folderSummary: DriveFileSummary | null = null;
-    if (project.driveFolderId) {
-      folderSummary = await client.verifyFileExists(project.driveFolderId);
-    }
-    if (!folderSummary) {
-      const safeFolderName = sanitizeFileName(project.title, 'Untitled Book');
-      folderSummary = await client.findFolderByName(safeFolderName, root.id);
-    }
+    const { folder: folderSummary } = await resolveVerifiedBookFolder(
+      client,
+      project,
+      root.id,
+      {
+        createIfMissing: false,
+        checkExistingDriveFolderId: true,
+      },
+    );
 
     if (!folderSummary) {
       onProgress?.({
@@ -2375,6 +2556,7 @@ export async function rescanBookDriveFolder(
     });
 
     // Pull & merge existing project.json first (ADR-05 pull-before-push invariant)
+    const hadCoverBeforePull = project.hasCover;
     await pullSingleBookFolderFromDrive(client, folderSummary, {
       isShared: project.isShared,
       defaultRole: latestRole,
@@ -2385,7 +2567,7 @@ export async function rescanBookDriveFolder(
     const localRecs = await listProjectRecordings(projectId);
 
     const now = Date.now();
-    let updatedCover = false;
+    let updatedCover = !hadCoverBeforePull && freshProject.hasCover;
     let hasCover = freshProject.hasCover;
     let coverMimeType = freshProject.coverMimeType;
     let coverUpdatedAt = freshProject.coverUpdatedAt;
@@ -2440,116 +2622,107 @@ export async function rescanBookDriveFolder(
       }
     }
 
-    // Step 2 (Pass A): Self-heal existing generic-named / duplicate cloud_only entries
-    // Walk in authority order so synced & properly named chapters always win over
-    // cloud_only duplicates. Never auto-delete locally cached recordings.
-    const rankedExisting = presentRecs.slice().sort(compareRecordingAuthority);
-    const trackedMd5s = new Set<string>();
-    const trackedTitleSizes = new Set<string>();
-    const duplicateDropIds = new Set<string>();
+    const toExistingSlot = (
+      rec: Recording,
+      resolvedName?: string,
+    ): ExistingChapterSlot & { rec: Recording } => {
+      const driveFile = findDriveFileForRec(rec);
+      return {
+        rec,
+        id: rec.id,
+        name: rec.name,
+        orderIndex: rec.orderIndex,
+        syncStatus: rec.syncStatus,
+        durationMs: rec.durationMs,
+        peaksLength: rec.peaks.length,
+        fileSizeBytes: rec.fileSizeBytes || Number(driveFile?.size) || 0,
+        driveFileId: rec.driveFileId ?? driveFile?.id,
+        driveFileName: rec.driveFileName ?? driveFile?.name,
+        md5Checksum: driveFile?.md5Checksum,
+        resolvedName,
+      };
+    };
+
+    // Step 2 (Pass A): Fast pre-dedupe via unified dedupeExistingChapters (avoids Range
+    // reads on exact MD5 cloud_only duplicates), then probe generic-named chapters and
+    // run final dedupe so title+size duplicates are caught even without md5Checksum.
+    const preDedupe = dedupeExistingChapters(
+      presentRecs.map((r) => toExistingSlot(r)),
+    );
     const resolvedExistingMeta = new Map<string, ResolvedImportedChapterMeta>();
 
-    for (const rec of rankedExisting) {
+    for (const slot of preDedupe.kept) {
+      const rec = slot.rec;
       const driveFile = findDriveFileForRec(rec);
-      const md5 = driveFile?.md5Checksum?.trim().toLowerCase() || '';
-      const effSize = rec.fileSizeBytes || Number(driveFile?.size) || 0;
-
-      // Fast exact content duplicate check via Drive md5Checksum (zero Range reads)
-      if (rec.syncStatus === 'cloud_only' && md5 && trackedMd5s.has(md5)) {
-        duplicateDropIds.add(rec.id);
-        continue;
-      }
-
-      // Probe embedded metadata for generic-named chapters (e.g. timestamp filenames
-      // like "2026-11-15 21.34.10") so we can resolve their real chapter title & track
-      // number AND catch title+size duplicates even when md5Checksum is unavailable.
-      let resolved: ResolvedImportedChapterMeta | undefined;
       const shouldProbeExisting =
         isGenericRecorderTitle(rec.name) &&
         (rec.syncStatus === 'cloud_only' ||
           !/^\d{2,}\s*-\s*/.test(rec.driveFileName || ''));
+      if (!shouldProbeExisting) continue;
 
-      if (shouldProbeExisting) {
-        const fileName = rec.driveFileName || `${rec.name}.${rec.extension}`;
-        const derivedTitle = deriveChapterNameFromFileName(
-          fileName,
-          rec.orderIndex,
-        );
-        if (rec.syncStatus !== 'cloud_only') {
-          const localBlob = await getRecordingBlob(rec.id);
-          if (localBlob) {
-            const embedded = await extractAudioMetadataFromBlob(
-              localBlob,
-              rec.extension,
-            );
-            resolved = resolveImportedChapterMetadata(
-              fileName,
-              derivedTitle,
-              embedded,
-              rec.orderIndex,
-            );
-          }
-        } else if (driveFile && effSize > 0) {
-          resolved = await probeDriveAudioMetadata(
-            client,
-            driveFile.id,
-            effSize,
-            driveFile.name,
-            derivedTitle,
+      const fileName = rec.driveFileName || `${rec.name}.${rec.extension}`;
+      const derivedTitle = deriveChapterNameFromFileName(
+        fileName,
+        rec.orderIndex,
+      );
+      let resolved: ResolvedImportedChapterMeta | undefined;
+      if (rec.syncStatus !== 'cloud_only') {
+        const localBlob = await getRecordingBlob(rec.id);
+        if (localBlob) {
+          const embedded = await extractAudioMetadataFromBlob(
+            localBlob,
             rec.extension,
+          );
+          resolved = resolveImportedChapterMetadata(
+            fileName,
+            derivedTitle,
+            embedded,
             rec.orderIndex,
           );
         }
-
-        if (
-          resolved &&
-          (resolved.titleSource === 'embedded_description' ||
-            resolved.titleSource === 'embedded_title') &&
-          !isGenericRecorderTitle(resolved.suggestedName)
-        ) {
-          resolvedExistingMeta.set(rec.id, resolved);
-        } else {
-          resolved = undefined;
-        }
+      } else if (driveFile && slot.fileSizeBytes > 0) {
+        resolved = await probeDriveAudioMetadata(
+          client,
+          driveFile.id,
+          slot.fileSizeBytes,
+          driveFile.name,
+          derivedTitle,
+          rec.extension,
+          rec.orderIndex,
+        );
       }
-
-      const currentTitleSizeKey = !isGenericRecorderTitle(rec.name)
-        ? makeTitleSizeKey(rec.name, effSize)
-        : null;
-      const resolvedTitleSizeKey = resolved
-        ? makeTitleSizeKey(resolved.suggestedName, effSize)
-        : null;
 
       if (
-        rec.syncStatus === 'cloud_only' &&
-        ((currentTitleSizeKey && trackedTitleSizes.has(currentTitleSizeKey)) ||
-          (resolvedTitleSizeKey && trackedTitleSizes.has(resolvedTitleSizeKey)))
+        resolved &&
+        (resolved.titleSource === 'embedded_description' ||
+          resolved.titleSource === 'embedded_title') &&
+        !isGenericRecorderTitle(resolved.suggestedName)
       ) {
-        duplicateDropIds.add(rec.id);
-        resolvedExistingMeta.delete(rec.id);
-        continue;
+        resolvedExistingMeta.set(rec.id, resolved);
       }
-
-      if (md5) trackedMd5s.add(md5);
-      if (currentTitleSizeKey) trackedTitleSizes.add(currentTitleSizeKey);
-      if (resolvedTitleSizeKey) trackedTitleSizes.add(resolvedTitleSizeKey);
     }
 
+    const postDedupe = dedupeExistingChapters(
+      presentRecs.map((r) =>
+        toExistingSlot(r, resolvedExistingMeta.get(r.id)?.suggestedName),
+      ),
+    );
+
     let removedDuplicates = 0;
-    for (const dupId of duplicateDropIds) {
+    for (const dupId of postDedupe.dropIds) {
       await deleteRecording(dupId);
       deletedIdsSet.add(dupId);
       removedDuplicates += 1;
     }
 
-    const survivingRecs: Recording[] = [];
+    const survivingSlots: ExistingChapterSlot[] = [];
     const recById = new Map<string, Recording>();
     const dirtyIds = new Set<string>();
     const repositionSlots: TrackedChapterSlot[] = [];
     let updatedMetadata = 0;
 
-    for (const rec of presentRecs) {
-      if (duplicateDropIds.has(rec.id)) continue;
+    for (const slot of postDedupe.kept) {
+      const rec = slot.rec;
       const resolved = resolvedExistingMeta.get(rec.id);
       let nextRec = rec;
       if (resolved) {
@@ -2572,18 +2745,21 @@ export async function rescanBookDriveFolder(
           });
         }
       }
-      survivingRecs.push(nextRec);
       recById.set(nextRec.id, nextRec);
+      survivingSlots.push({
+        ...slot,
+        name: nextRec.name,
+        resolvedName: resolved?.suggestedName,
+      });
     }
 
-    // Step 3 (Pass B): Discover untracked audio files in Drive, inspect embedded
-    // metadata via Range requests, skip content/title duplicates, and insert at
-    // natural 1-based track slots.
+    // Step 3 (Pass B): Discover untracked audio files in Drive, probe embedded metadata
+    // via Range requests, and run the unified `planChapterIngestion` planner.
     const trackedIds = new Set(
-      survivingRecs.map((r) => r.driveFileId).filter(Boolean),
+      survivingSlots.map((r) => r.driveFileId).filter(Boolean),
     );
     const trackedNamesLower = new Set(
-      survivingRecs
+      survivingSlots
         .map((r) => (r.driveFileName || '').toLowerCase())
         .filter(Boolean),
     );
@@ -2596,7 +2772,7 @@ export async function rescanBookDriveFolder(
         if (trackedIds.has(f.id)) return false;
         if (trackedNamesLower.has(f.name.toLowerCase())) return false;
         const md5 = f.md5Checksum?.trim().toLowerCase() || '';
-        if (md5 && trackedMd5s.has(md5)) return false;
+        if (md5 && postDedupe.trackedMd5s.has(md5)) return false;
         return detectImportedAudioFormat(f.name, f.mimeType) !== null;
       })
       .sort((a, b) =>
@@ -2611,8 +2787,15 @@ export async function rescanBookDriveFolder(
       googleAuth.getState().userName?.trim() ||
       undefined;
 
-    const incomingSlots: TrackedChapterSlot[] = [];
-    let addedChapters = 0;
+    interface DriveIncomingCandidate extends IncomingChapterCandidate {
+      file: DriveFileSummary;
+      resolved: ResolvedImportedChapterMeta;
+      mimeType: string;
+      extension: AudioExtension;
+    }
+
+    const incomingCandidates: DriveIncomingCandidate[] = [];
+    const seenBatchMd5s = new Set<string>(postDedupe.trackedMd5s);
 
     for (let idx = 0; idx < newAudioCandidates.length; idx += 1) {
       const file = newAudioCandidates[idx];
@@ -2620,10 +2803,11 @@ export async function rescanBookDriveFolder(
       if (!detected) continue;
 
       const md5 = file.md5Checksum?.trim().toLowerCase() || '';
-      if (md5 && trackedMd5s.has(md5)) continue;
+      if (md5 && seenBatchMd5s.has(md5)) continue;
+      if (md5) seenBatchMd5s.add(md5);
 
       const fileSize = Number(file.size) || 0;
-      const fallbackOrderIndex = recById.size;
+      const fallbackOrderIndex = survivingSlots.length + incomingCandidates.length;
       const derivedName = deriveChapterNameFromFileName(
         file.name,
         fallbackOrderIndex,
@@ -2648,61 +2832,64 @@ export async function rescanBookDriveFolder(
         fallbackOrderIndex,
       );
 
-      const titleSizeKey = makeTitleSizeKey(resolved.suggestedName, fileSize);
-      if (titleSizeKey && trackedTitleSizes.has(titleSizeKey)) {
-        continue;
-      }
-
-      const parsedMod = file.modifiedTime ? Date.parse(file.modifiedTime) : NaN;
-      const itemTs = now + addedChapters;
-      const rec: Recording = {
+      incomingCandidates.push({
         id: createId('rec'),
-        projectId: freshProject.id,
         name: resolved.suggestedName,
-        notes: resolved.suggestedNotes,
-        recordedBy: resolved.suggestedNarrator || narratorAttribution,
-        orderIndex: fallbackOrderIndex,
-        durationMs: 0,
+        trackNumber: resolved.trackNumber,
+        fileSizeBytes: fileSize,
+        md5Checksum: file.md5Checksum,
+        driveFileId: file.id,
+        driveFileName: file.name,
+        hasLocalAudio: false,
+        file,
+        resolved,
         mimeType: detected.mimeType,
         extension: detected.extension,
+      });
+    }
+
+    const plan = planChapterIngestion(survivingSlots, incomingCandidates, {
+      respectTrackNumbers: true,
+      deduplicateWithinBatchByMd5: true,
+      existingRepositionSlots: repositionSlots,
+    });
+
+    let addedChapters = 0;
+    for (const cand of plan.toAdd) {
+      const parsedMod = cand.file.modifiedTime
+        ? Date.parse(cand.file.modifiedTime)
+        : NaN;
+      const itemTs = now + addedChapters;
+      const rec: Recording = {
+        id: cand.id,
+        projectId: freshProject.id,
+        name: cand.resolved.suggestedName,
+        notes: cand.resolved.suggestedNotes,
+        recordedBy: cand.resolved.suggestedNarrator || narratorAttribution,
+        orderIndex: survivingSlots.length + addedChapters,
+        durationMs: 0,
+        mimeType: cand.mimeType,
+        extension: cand.extension,
         sampleRate: 0,
         channels: 1,
         deviceLabel: 'Google Drive',
-        fileSizeBytes: fileSize,
+        fileSizeBytes: cand.fileSizeBytes,
         peaks: [],
-        driveFileId: file.id,
-        driveFileName: file.name,
+        driveFileId: cand.file.id,
+        driveFileName: cand.file.name,
         syncStatus: 'cloud_only',
         createdAt: Number.isFinite(parsedMod) ? parsedMod : itemTs,
         updatedAt: itemTs,
       };
-
-      if (md5) trackedMd5s.add(md5);
-      if (titleSizeKey) trackedTitleSizes.add(titleSizeKey);
-
       recById.set(rec.id, rec);
       dirtyIds.add(rec.id);
-      incomingSlots.push({ id: rec.id, trackNumber: resolved.trackNumber });
       addedChapters += 1;
     }
 
-    // Step 4: Compute final chapter order (inserting tracked chapters at their
-    // 1-based slot) and persist any created/updated/reordered chapters.
-    const repositionIdSet = new Set(repositionSlots.map((s) => s.id));
-    const baseIds = survivingRecs
-      .filter((r) => !repositionIdSet.has(r.id))
-      .map((r) => r.id);
-    const allSlotsToInsert = [...repositionSlots, ...incomingSlots];
-    const orderedIds =
-      allSlotsToInsert.length > 0
-        ? buildInsertedChapterOrder(baseIds, allSlotsToInsert, {
-            respectTrackNumbers: true,
-          })
-        : baseIds;
-
+    // Step 4: Persist final chapter order computed by the unified planner
     const finalRecs: Recording[] = [];
-    for (let i = 0; i < orderedIds.length; i += 1) {
-      const existing = recById.get(orderedIds[i]);
+    for (let i = 0; i < plan.orderedIds.length; i += 1) {
+      const existing = recById.get(plan.orderedIds[i]);
       if (!existing) continue;
       const orderChanged = existing.orderIndex !== i;
       const nextRec: Recording = orderChanged
@@ -2820,10 +3007,12 @@ export async function downloadCloudRecording(
 
   return withAuthorizedClient(clientOverride, async (client) => {
     const rawBlob = await client.downloadFileBlob(rec.driveFileId!);
-    const blob = normalizeAudioBlobType(rawBlob, rec);
+    const prepared = await preparePlayableAudioBlob(rawBlob, rec);
+    const blob = prepared.blob;
     await putRecordingBlob(recordingId, blob);
 
     let hydrated: Partial<Recording> = {};
+    let didHydrateMetadata = false;
     if (rec.durationMs <= 0 || (rec.sampleRate <= 0 && rec.peaks.length === 0)) {
       try {
         const bytes = await blobToArrayBuffer(blob);
@@ -2854,6 +3043,11 @@ export async function downloadCloudRecording(
           fileSizeBytes: blob.size || rec.fileSizeBytes,
           peaks: analysis.peaks.length > 0 ? analysis.peaks : rec.peaks,
         };
+        didHydrateMetadata = Boolean(
+          canHydrateTitle ||
+            analysis.durationMs > 0 ||
+            analysis.peaks.length > 0,
+        );
       } catch {
         // Metadata hydration is best-effort; never block cloud playback
       }
@@ -2865,6 +3059,9 @@ export async function downloadCloudRecording(
       fileSizeBytes: hydrated.fileSizeBytes ?? (blob.size || rec.fileSizeBytes),
       syncStatus: 'synced',
       syncError: undefined,
+      updatedAt: didHydrateMetadata
+        ? Math.max(rec.updatedAt + 1, Date.now())
+        : rec.updatedAt,
     });
     return blob;
   });

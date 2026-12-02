@@ -27,6 +27,7 @@ import {
   importSharedBookIntoLibrary,
   isUnsharedPersonalBook,
   mirrorImportedBookFromSource,
+  pushProjectToDrive,
   rescanBookDriveFolder,
   shareLocalBooksIntoSharedLibrary,
   syncAllWithDrive,
@@ -3520,6 +3521,306 @@ describe('Google Drive client & two-way syncService', () => {
     );
 
     expect(trashedIds).toEqual([]);
+  });
+
+  it('adopts an existing untracked byte-identical Drive file in-place during pushProjectToDrive instead of uploading a duplicate binary', async () => {
+    const { computeBytesMd5Hex } = await import('../../audio/chapterIngestion');
+    const audioBytes = new Uint8Array([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    const audioMd5 = computeBytesMd5Hex(audioBytes);
+
+    const book: BookProject = {
+      id: 'book-adopt-1',
+      title: 'Matilda Adopt',
+      author: 'Roald Dahl',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: '',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'adopt-folder-1',
+      driveMetadataFileId: 'adopt-meta-1',
+      accessRole: 'owner',
+      syncStatus: 'pending_upload',
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    const importedRec: Recording = {
+      id: 'rec-adopt-1',
+      projectId: book.id,
+      name: 'Domnul wormud',
+      notes: '',
+      recordedBy: 'Bogdan',
+      orderIndex: 0,
+      durationMs: 4000,
+      mimeType: 'audio/mp4',
+      extension: 'm4a',
+      sampleRate: 44100,
+      channels: 1,
+      fileSizeBytes: audioBytes.byteLength,
+      peaks: [0.4],
+      syncStatus: 'pending_upload',
+      createdAt: 1500,
+      updatedAt: 1500,
+    };
+
+    await putProject(book);
+    await putRecording(
+      importedRec,
+      new Blob([audioBytes.buffer as ArrayBuffer], { type: 'audio/mp4' }),
+    );
+
+    const renamedCalls: Array<{ fileId: string; name: string }> = [];
+    let resumableUploadCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/adopt-folder-1?fields=') && method === 'GET') {
+        return jsonResponse({
+          id: 'adopt-folder-1',
+          name: 'Matilda Adopt',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('adopt-folder-1') && url.includes('in+parents') && method === 'GET') {
+        return jsonResponse({
+          files: [
+            { id: 'adopt-meta-1', name: 'project.json', mimeType: 'application/json' },
+            // Raw file dropped in Drive earlier with exact same bytes/MD5!
+            {
+              id: 'drive-raw-existing',
+              name: '2026-11-15 15.30.08.m4a',
+              mimeType: 'audio/mp4',
+              size: String(audioBytes.byteLength),
+              md5Checksum: audioMd5,
+            },
+          ],
+        });
+      }
+      if (url.includes('/files/adopt-meta-1?alt=media') && method === 'GET') {
+        return jsonResponse({
+          schemaVersion: 1,
+          id: book.id,
+          title: book.title,
+          author: book.author,
+          narrator: '',
+          dedicatedTo: '',
+          description: '',
+          language: '',
+          tags: [],
+          coverColor: book.coverColor,
+          createdAt: 1000,
+          updatedAt: 1000,
+          recordings: [],
+        });
+      }
+      if (method === 'PATCH' && url.includes('/drive/v3/files/drive-raw-existing')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { name?: string };
+        renamedCalls.push({ fileId: 'drive-raw-existing', name: body.name ?? '' });
+        return jsonResponse({ id: 'drive-raw-existing', name: body.name });
+      }
+      if (url.includes('uploadType=resumable')) {
+        resumableUploadCalls += 1;
+        return jsonResponse({ id: 'unexpected-duplicate-upload' });
+      }
+      if (url.includes('uploadType=multipart')) {
+        return jsonResponse({
+          id: 'adopt-meta-1',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const client = new DriveClient('test-token');
+    await pushProjectToDrive(client, book.id, 'root-adopt');
+
+    // Adopted & renamed in place with ZERO duplicate resumable binary upload!
+    expect(resumableUploadCalls).toBe(0);
+    expect(renamedCalls).toEqual([
+      { fileId: 'drive-raw-existing', name: '01 - Domnul wormud.m4a' },
+    ]);
+    const savedRec = await getRecording(importedRec.id);
+    expect(savedRec?.driveFileId).toBe('drive-raw-existing');
+    expect(savedRec?.driveFileName).toBe('01 - Domnul wormud.m4a');
+    expect(savedRec?.syncStatus).toBe('synced');
+  });
+
+  it('honors cover removal LWW tombstone without resurrecting cover on pushProjectToDrive and trashes stale Drive cover', async () => {
+    const book: BookProject = {
+      id: 'book-cover-rm',
+      title: 'Cover Removal Test',
+      author: '',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: '',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      coverUpdatedAt: 5000, // newer than remote cover (2000)
+      driveFolderId: 'cover-rm-folder',
+      driveMetadataFileId: 'cover-rm-meta',
+      accessRole: 'owner',
+      syncStatus: 'pending_upload',
+      createdAt: 1000,
+      updatedAt: 5000,
+    };
+    await putProject(book);
+
+    const trashedFileIds: string[] = [];
+    let coverDownloaded = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/cover-rm-folder?fields=') && method === 'GET') {
+        return jsonResponse({
+          id: 'cover-rm-folder',
+          name: 'Cover Removal Test',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('cover-rm-folder') && url.includes('in+parents') && method === 'GET') {
+        return jsonResponse({
+          files: [
+            { id: 'cover-rm-meta', name: 'project.json', mimeType: 'application/json' },
+            { id: 'old-drive-cover', name: 'cover.jpg', mimeType: 'image/jpeg' },
+          ],
+        });
+      }
+      if (url.includes('/files/cover-rm-meta?alt=media') && method === 'GET') {
+        return jsonResponse({
+          schemaVersion: 1,
+          id: book.id,
+          title: book.title,
+          author: '',
+          narrator: '',
+          dedicatedTo: '',
+          description: '',
+          language: '',
+          tags: [],
+          coverColor: book.coverColor,
+          coverFileName: 'cover.jpg',
+          coverUpdatedAt: 2000,
+          createdAt: 1000,
+          updatedAt: 2000,
+          recordings: [],
+        });
+      }
+      if (url.includes('/files/old-drive-cover?alt=media') && method === 'GET') {
+        coverDownloaded = true;
+        return new Response(new Uint8Array([0xff, 0xd8]).buffer as ArrayBuffer, { status: 200 });
+      }
+      if (method === 'PATCH' && url.includes('/drive/v3/files/old-drive-cover')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { trashed?: boolean };
+        if (body.trashed) trashedFileIds.push('old-drive-cover');
+        return jsonResponse({ id: 'old-drive-cover' });
+      }
+      if (url.includes('uploadType=multipart')) {
+        return jsonResponse({
+          id: 'cover-rm-meta',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    await pushProjectToDrive(new DriveClient('test-token'), book.id, 'root-1');
+    expect(coverDownloaded).toBe(false);
+    expect(trashedFileIds).toEqual(['old-drive-cover']);
+    const after = await getProject(book.id);
+    expect(after?.hasCover).toBe(false);
+    expect(after?.driveCoverFileId).toBeUndefined();
+  });
+
+  it('refuses to hijack a same-named Drive folder belonging to another book during rescanBookDriveFolder (ADR-05 Invariant #6)', async () => {
+    const localBook: BookProject = {
+      id: 'book-rescan-local-new',
+      title: 'Shared Title',
+      author: '',
+      narrator: '',
+      dedicatedTo: '',
+      description: '',
+      language: '',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      syncStatus: 'local_only',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    await putProject(localBook);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/root-guard?fields=')) {
+        return jsonResponse({
+          id: 'root-guard',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (decodeURIComponent(url).includes("name = 'Shared Title'")) {
+        return jsonResponse({
+          files: [
+            {
+              id: 'other-book-folder',
+              name: 'Shared Title',
+              mimeType: 'application/vnd.google-apps.folder',
+              ownedByMe: true,
+            },
+          ],
+        });
+      }
+      if (url.includes('other-book-folder') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'other-book-meta', name: 'project.json', mimeType: 'application/json' },
+          ],
+        });
+      }
+      if (url.includes('/files/other-book-meta?alt=media')) {
+        return jsonResponse({
+          schemaVersion: 1,
+          id: 'book-completely-different',
+          title: 'Shared Title',
+          author: '',
+          narrator: '',
+          dedicatedTo: '',
+          description: '',
+          language: '',
+          tags: [],
+          coverColor: '#3D6352',
+          createdAt: 500,
+          updatedAt: 500,
+          recordings: [],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-guard' };
+    const res = await rescanBookDriveFolder(
+      localBook.id,
+      settings,
+      undefined,
+      new DriveClient('test-token'),
+    );
+    expect(res.folderFound).toBe(false);
+    expect((await getProject(localBook.id))?.driveFolderId).toBeUndefined();
   });
 });
 

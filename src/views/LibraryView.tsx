@@ -816,7 +816,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         <Cloud size={12} />
                       </span>
                     )}
-                    {authState.status === 'connected' && hasPending && (
+                    {(authState.status === 'connected' ||
+                      (authState.status === 'expired' &&
+                        authState.hasPersistentRefresh)) &&
+                      hasPending && (
                       <span
                         className="book-card__sync-dot book-card__sync-dot--pending"
                         title="Has recordings pending Drive sync"

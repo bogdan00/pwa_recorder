@@ -192,7 +192,19 @@ export async function putProject(project: BookProject): Promise<void> {
 
 export async function deleteProject(projectId: string): Promise<void> {
   const db = await getDb();
-  const recs = await db.getAllFromIndex('recordings', 'by-project', projectId);
+  const [recs, allDrafts] = await Promise.all([
+    db.getAllFromIndex('recordings', 'by-project', projectId),
+    db.getAll('drafts'),
+  ]);
+  const projectDraftIds = allDrafts
+    .filter((d) => d.projectId === projectId)
+    .map((d) => d.id);
+  const draftChunkKeys: string[] = [];
+  for (const draftId of projectDraftIds) {
+    const keys = await db.getAllKeysFromIndex('draftChunks', 'by-draft', draftId);
+    draftChunkKeys.push(...keys);
+  }
+
   const tx = db.transaction(
     [
       'projects',
@@ -201,6 +213,8 @@ export async function deleteProject(projectId: string): Promise<void> {
       'recordingBlobs',
       'recordingMasters',
       'playbackProgress',
+      'drafts',
+      'draftChunks',
     ],
     'readwrite',
   );
@@ -211,6 +225,12 @@ export async function deleteProject(projectId: string): Promise<void> {
     await tx.objectStore('recordings').delete(rec.id);
     await tx.objectStore('recordingBlobs').delete(rec.id);
     await tx.objectStore('recordingMasters').delete(rec.id);
+  }
+  for (const draftId of projectDraftIds) {
+    await tx.objectStore('drafts').delete(draftId);
+  }
+  for (const key of draftChunkKeys) {
+    await tx.objectStore('draftChunks').delete(key);
   }
   await tx.done;
 }

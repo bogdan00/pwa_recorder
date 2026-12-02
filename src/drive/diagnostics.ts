@@ -13,6 +13,7 @@ import {
 } from '../audio/recordingPerfTelemetry';
 import { APP_VERSION } from '../utils/appVersion';
 import { downloadBlob } from '../utils/blob';
+import { sanitizeFileName } from '../utils/format';
 import {
   clearSyncDebugLog,
   getSyncDebugLog,
@@ -273,7 +274,12 @@ export async function buildSyncDiagnosticsReport(
       let rootIdToProbe = settings.driveRootFolderId;
       if (!rootIdToProbe) {
         const found = await client
-          .findFolderByName(settings.driveRootFolderName || 'StoryTape Audiobooks')
+          .findFolderByName(
+            sanitizeFileName(
+              settings.driveRootFolderName || '',
+              'StoryTape Audiobooks',
+            ),
+          )
           .catch(() => null);
         rootIdToProbe = found?.id;
       }

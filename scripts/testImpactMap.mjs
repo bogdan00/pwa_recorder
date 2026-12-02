@@ -191,7 +191,10 @@ export const JOURNEY_IMPACT_RULES = [
     patterns: [
       'src/audio/audioImporter.ts',
       'src/audio/audioMetadata.ts',
+      'src/audio/audioMime.ts',
+      'src/audio/chapterIngestion.ts',
       'src/audio/__tests__/audioMetadata.test.ts',
+      'src/audio/__tests__/chapterIngestion.test.ts',
       'src/components/ImportAudioSheet.*',
       'src/components/__tests__/ImportAudioSheet.test.tsx',
       'e2e/cuj-12-import-custom-audio.spec.ts',
@@ -199,6 +202,7 @@ export const JOURNEY_IMPACT_RULES = [
     unitTests: [
       'src/audio/__tests__/audioImporter.test.ts',
       'src/audio/__tests__/audioMetadata.test.ts',
+      'src/audio/__tests__/chapterIngestion.test.ts',
       'src/components/__tests__/ImportAudioSheet.test.tsx',
     ],
     formalZ3Tests: [],

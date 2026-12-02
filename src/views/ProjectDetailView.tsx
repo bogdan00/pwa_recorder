@@ -24,7 +24,10 @@ import type {
   Recording,
 } from '../types/models';
 import { usePlayer } from '../player/PlayerContext';
-import { formatBookNarrators, formatHumanDuration } from '../utils/format';
+import {
+  formatHumanDuration,
+  resolveBookNarratorLabel,
+} from '../utils/format';
 import { BookCover } from '../components/BookCover';
 import { ChapterReorderList } from '../components/ChapterReorderList';
 import { useConfirm } from '../components/ConfirmDialogContext';
@@ -90,7 +93,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
   const confirm = useConfirm();
   const [reorderMode, setReorderMode] = useState(false);
   const totalMs = recordings.reduce((acc, r) => acc + r.durationMs, 0);
-  const derivedNarrator = formatBookNarrators(recordings);
+  const derivedNarrator = resolveBookNarratorLabel(project, recordings);
   const completedIds = new Set(progress?.completedRecordingIds ?? []);
   const isImported = Boolean(project.importedFrom);
   const isDriveReadOnly = project.accessRole === 'reader';

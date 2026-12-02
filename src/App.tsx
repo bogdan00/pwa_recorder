@@ -13,7 +13,11 @@ import {
   deleteProjectCover,
   deleteRecording,
   deleteRecordingMaster,
+  getPlaybackProgress,
+  getProject,
   getRecordingBlob,
+  listProjectRecordings,
+  putPlaybackProgress,
   putProject,
   putProjectCover,
   putRecording,
@@ -25,8 +29,14 @@ import {
   loadSettings,
   saveSettings,
 } from './storage/settings';
-import { buildInsertedChapterOrder } from './audio/audioMetadata';
-import { googleAuth } from './drive/googleAuth';
+import { isGenericRecorderTitle } from './audio/audioMetadata';
+import {
+  computeBlobMd5Hex,
+  planChapterIngestion,
+  type ExistingChapterSlot,
+  type IncomingChapterCandidate,
+} from './audio/chapterIngestion';
+import { googleAuth, isDriveUsable } from './drive/googleAuth';
 import { shareAudioChapter } from './drive/shareUtils';
 import {
   downloadCloudRecording,
@@ -631,6 +641,9 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   };
 
   // Custom audio files imported from user's device into a book
+  // Routed through the same unified `planChapterIngestion` pipeline as Drive Rescan
+  // so re-importing an existing chapter upgrades cloud_only entries in place and
+  // never creates duplicates.
   const handleImportAudio = async (
     project: BookProject,
     submission: ImportAudioSubmission,
@@ -642,32 +655,124 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     if (submission.items.length === 0) return;
 
     const existing = recordingsByProject.get(project.id) ?? [];
+    const existingById = new Map(existing.map((r) => [r.id, r]));
     const baseTime = Date.now();
     const canAutoSync = canAutoSyncDrive();
     const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
     const narratorAttribution = submission.recordedBy?.trim() || undefined;
 
-    const preparedNew = submission.items.map((item) => ({
-      id: createId('rec'),
-      item,
+    // Size-gated MD5: only hash bytes when an incoming file shares an exact byte
+    // size with an existing chapter in this book (zero CPU overhead otherwise).
+    const existingSizes = new Set(
+      existing.map((r) => r.fileSizeBytes).filter((s) => s > 0),
+    );
+    const incomingSizes = new Set(
+      submission.items.map((item) => item.analysis.fileSizeBytes).filter((s) => s > 0),
+    );
+    const sharedSizes = new Set(
+      Array.from(incomingSizes).filter((s) => existingSizes.has(s)),
+    );
+
+    const existingMd5ById = new Map<string, string>();
+    if (sharedSizes.size > 0) {
+      for (const rec of existing) {
+        if (!sharedSizes.has(rec.fileSizeBytes)) continue;
+        const localBlob = await getRecordingBlob(rec.id);
+        if (localBlob && localBlob.size === rec.fileSizeBytes) {
+          existingMd5ById.set(rec.id, await computeBlobMd5Hex(localBlob));
+        }
+      }
+    }
+
+    const existingSlots: ExistingChapterSlot[] = existing.map((rec) => ({
+      id: rec.id,
+      name: rec.name,
+      orderIndex: rec.orderIndex,
+      syncStatus: rec.syncStatus,
+      durationMs: rec.durationMs,
+      peaksLength: rec.peaks.length,
+      fileSizeBytes: rec.fileSizeBytes,
+      driveFileId: rec.driveFileId,
+      driveFileName: rec.driveFileName,
+      md5Checksum: existingMd5ById.get(rec.id),
     }));
 
-    const finalOrderedIds = buildInsertedChapterOrder(
-      existing.map((r) => r.id),
-      preparedNew.map(({ id, item }) => ({
-        id,
+    type UiIncomingCandidate = IncomingChapterCandidate & {
+      item: ImportAudioSubmission['items'][number];
+    };
+
+    const incomingCandidates: UiIncomingCandidate[] = [];
+    for (const item of submission.items) {
+      const md5 = sharedSizes.has(item.analysis.fileSizeBytes)
+        ? await computeBlobMd5Hex(item.analysis.blob)
+        : undefined;
+      incomingCandidates.push({
+        id: createId('rec'),
+        name: item.name,
         trackNumber: item.analysis.trackNumber,
-      })),
-      { respectTrackNumbers: submission.respectTrackNumbers ?? true },
-    );
+        fileSizeBytes: item.analysis.fileSizeBytes,
+        md5Checksum: md5,
+        driveFileName: item.analysis.originalFileName,
+        hasLocalAudio: true,
+        item,
+      });
+    }
+
+    const plan = planChapterIngestion(existingSlots, incomingCandidates, {
+      respectTrackNumbers: submission.respectTrackNumbers ?? true,
+      deduplicateWithinBatchByMd5: false,
+    });
+
     const finalIndexById = new Map<string, number>(
-      finalOrderedIds.map((id, i) => [id, i]),
+      plan.orderedIds.map((id, i) => [id, i]),
     );
 
-    for (let idx = 0; idx < preparedNew.length; idx += 1) {
-      const { id, item } = preparedNew[idx];
+    // 1. Upgrade any matched cloud_only chapters in place with local audio + metadata
+    for (let idx = 0; idx < plan.toUpgrade.length; idx += 1) {
+      const { existingId, candidate } = plan.toUpgrade[idx];
+      const existingRec = existingById.get(existingId);
+      if (!existingRec) continue;
+      const item = candidate.item;
+      const orderIndex = finalIndexById.get(existingId) ?? existingRec.orderIndex;
+      const nextName =
+        isGenericRecorderTitle(existingRec.name) || item.name.trim().length > 0
+          ? item.name
+          : existingRec.name;
+      const upgradedRec: Recording = {
+        ...existingRec,
+        name: nextName,
+        notes: existingRec.notes || item.notes?.trim() || '',
+        recordedBy:
+          existingRec.recordedBy ||
+          narratorAttribution ||
+          item.analysis.suggestedNarrator ||
+          undefined,
+        orderIndex,
+        durationMs: item.analysis.durationMs || existingRec.durationMs,
+        mimeType: item.analysis.mimeType,
+        extension: item.analysis.extension,
+        sampleRate: item.analysis.sampleRate || existingRec.sampleRate,
+        bitrateKbps: item.analysis.bitrateKbps ?? existingRec.bitrateKbps,
+        bitDepth: item.analysis.bitDepth ?? existingRec.bitDepth,
+        channels: item.analysis.channels,
+        fileSizeBytes: item.analysis.fileSizeBytes || existingRec.fileSizeBytes,
+        peaks: item.analysis.peaks.length > 0 ? item.analysis.peaks : existingRec.peaks,
+        syncStatus: existingRec.driveFileId
+          ? 'synced'
+          : hasLinkedDrive
+            ? 'pending_upload'
+            : 'local_only',
+        syncError: undefined,
+        updatedAt: Math.max(existingRec.updatedAt, baseTime + idx),
+      };
+      await putRecording(upgradedRec, item.analysis.blob);
+    }
+
+    // 2. Persist genuinely new chapters
+    for (let idx = 0; idx < plan.toAdd.length; idx += 1) {
+      const { id, item } = plan.toAdd[idx];
       const orderIndex = finalIndexById.get(id) ?? existing.length + idx;
-      const itemNow = baseTime + idx;
+      const itemNow = baseTime + plan.toUpgrade.length + idx;
       const rec: Recording = {
         id,
         projectId: project.id,
@@ -698,26 +803,43 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
       await putRecording(rec, item.analysis.blob);
     }
 
-    // Re-index existing chapters cleanly whenever an imported chapter was inserted before the end
-    await reorderProjectRecordings(project.id, finalOrderedIds);
-
-    await putProject({
-      ...project,
-      syncStatus: hasLinkedDrive ? 'pending_upload' : project.syncStatus,
-      updatedAt: baseTime + submission.items.length,
-    });
-    await reloadData();
-    await player.refreshChaptersForProject(project.id);
+    const mutatedCount = plan.toAdd.length + plan.toUpgrade.length;
+    if (mutatedCount > 0) {
+      // Re-index existing chapters cleanly whenever an imported/upgraded chapter moved
+      await reorderProjectRecordings(project.id, plan.orderedIds);
+      const latestProject = (await getProject(project.id)) ?? project;
+      await putProject({
+        ...latestProject,
+        syncStatus: hasLinkedDrive ? 'pending_upload' : latestProject.syncStatus,
+        updatedAt: Math.max(latestProject.updatedAt, baseTime + mutatedCount),
+      });
+      await reloadData();
+      await player.refreshChaptersForProject(project.id);
+    }
     closeOverlay('import-audio');
 
-    const count = submission.items.length;
-    notifySavedWithOptionalReconnect(
-      count === 1
-        ? `Imported "${submission.items[0].name}"`
-        : `Imported ${count} chapters`,
-      project.id,
-      canAutoSync,
-    );
+    const skippedCount = plan.skippedDuplicateIds.length;
+    if (mutatedCount === 0 && skippedCount > 0) {
+      showToast(
+        skippedCount === 1
+          ? 'Chapter is already in this book (duplicate skipped)'
+          : `Skipped ${skippedCount} duplicate chapters already in this book`,
+      );
+      return;
+    }
+
+    const skipSuffix =
+      skippedCount > 0
+        ? ` (${skippedCount} duplicate${skippedCount === 1 ? '' : 's'} skipped)`
+        : '';
+    const message =
+      plan.toAdd.length === 1 && plan.toUpgrade.length === 0
+        ? `Imported "${plan.toAdd[0].item.name}"${skipSuffix}`
+        : plan.toAdd.length === 0 && plan.toUpgrade.length > 0
+          ? `Cached ${plan.toUpgrade.length} existing chapter${plan.toUpgrade.length === 1 ? '' : 's'} locally${skipSuffix}`
+          : `Imported ${mutatedCount} chapters${skipSuffix}`;
+
+    notifySavedWithOptionalReconnect(message, project.id, canAutoSync);
 
     if (canAutoSync) {
       void drive.handleSyncProject(project.id, true);
@@ -752,16 +874,23 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     recordingId: string,
     newName: string,
   ) => {
-    const target = (recordingsByProject.get(project.id) ?? []).find(
-      (r) => r.id === recordingId,
-    );
+    if (project.accessRole === 'reader' || project.importedFrom) return;
+    const latestRecs = await listProjectRecordings(project.id);
+    const target = latestRecs.find((r) => r.id === recordingId);
     if (!target) return;
     const now = Date.now();
+    const canAutoSync = canAutoSyncDrive();
+    const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
     await putRecording({ ...target, name: newName, updatedAt: now });
-    await putProject({ ...project, updatedAt: now });
+    const latestProject = (await getProject(project.id)) ?? project;
+    await putProject({
+      ...latestProject,
+      syncStatus: hasLinkedDrive ? 'pending_upload' : latestProject.syncStatus,
+      updatedAt: Math.max(latestProject.updatedAt, now),
+    });
     await reloadData();
     await player.refreshChaptersForProject(project.id);
-    if (canAutoSyncDrive()) {
+    if (canAutoSync) {
       void drive.handleSyncProject(project.id, true);
     }
   };
@@ -770,11 +899,20 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     project: BookProject,
     orderedIds: string[],
   ) => {
+    if (project.accessRole === 'reader' || project.importedFrom) return;
+    const now = Date.now();
+    const canAutoSync = canAutoSyncDrive();
+    const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
     await reorderProjectRecordings(project.id, orderedIds);
-    await putProject({ ...project, updatedAt: Date.now() });
+    const latestProject = (await getProject(project.id)) ?? project;
+    await putProject({
+      ...latestProject,
+      syncStatus: hasLinkedDrive ? 'pending_upload' : latestProject.syncStatus,
+      updatedAt: Math.max(latestProject.updatedAt, now),
+    });
     await reloadData();
     await player.refreshChaptersForProject(project.id);
-    if (canAutoSyncDrive()) {
+    if (canAutoSync) {
       void drive.handleSyncProject(project.id, true);
     }
   };
@@ -847,6 +985,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     project: BookProject,
     recordingId: string,
   ) => {
+    if (project.accessRole === 'reader' || project.importedFrom) return;
     const rec = (recordingsByProject.get(project.id) ?? []).find(
       (r) => r.id === recordingId,
     );
@@ -868,18 +1007,54 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
       tone: 'danger',
       onConfirm: async () => {
         await deleteRecording(recordingId);
+        // Compact remaining chapters to dense 0..N-1 orderIndex
+        const remaining = await listProjectRecordings(project.id);
+        if (remaining.some((r, idx) => r.orderIndex !== idx)) {
+          await reorderProjectRecordings(
+            project.id,
+            remaining.map((r) => r.id),
+          );
+        }
+        // Clean up stale playback progress if it pointed at the deleted chapter
+        const prog = await getPlaybackProgress(project.id);
+        if (prog) {
+          const nextCompleted = prog.completedRecordingIds.filter(
+            (id) => id !== recordingId,
+          );
+          const needsProgUpdate =
+            prog.recordingId === recordingId ||
+            nextCompleted.length !== prog.completedRecordingIds.length;
+          if (needsProgUpdate) {
+            const fallbackRec = remaining[0];
+            await putPlaybackProgress({
+              ...prog,
+              recordingId:
+                prog.recordingId === recordingId
+                  ? (fallbackRec?.id ?? '')
+                  : prog.recordingId,
+              positionSec: prog.recordingId === recordingId ? 0 : prog.positionSec,
+              completedRecordingIds: nextCompleted,
+              updatedAt: Date.now(),
+            });
+          }
+        }
+        const now = Date.now();
+        const canAutoSync = canAutoSyncDrive();
+        const hasLinkedDrive = canAutoSync || googleAuth.getState().wasConnected;
+        const latestProject = (await getProject(project.id)) ?? project;
         const nextDeleted = Array.from(
-          new Set([...(project.deletedRecordingIds ?? []), recordingId]),
+          new Set([...(latestProject.deletedRecordingIds ?? []), recordingId]),
         );
         await putProject({
-          ...project,
+          ...latestProject,
           deletedRecordingIds: nextDeleted,
-          updatedAt: Date.now(),
+          syncStatus: hasLinkedDrive ? 'pending_upload' : latestProject.syncStatus,
+          updatedAt: Math.max(latestProject.updatedAt, now),
         });
         await reloadData();
         await player.refreshChaptersForProject(project.id);
         showToast('Recording deleted');
-        if (canAutoSyncDrive()) {
+        if (canAutoSync) {
           void drive.handleSyncProject(project.id, true);
         }
       },
@@ -1313,7 +1488,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
             ? shareSheetBook?.accessRole
             : settings.driveAccessRole
         }
-        isDriveConnected={drive.authState.status === 'connected'}
+        isDriveConnected={isDriveUsable(drive.authState)}
         onClose={() => closeOverlay('share')}
         onConnectDrive={() => drive.handleConnectDrive({ skipAutoSync: true })}
         onPrepareFolder={async () => {
@@ -1350,7 +1525,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
         open={pendingJoinInvite !== null}
         invite={pendingJoinInvite}
         settings={settings}
-        isDriveConnected={drive.authState.status === 'connected'}
+        isDriveConnected={isDriveUsable(drive.authState)}
         isJoining={drive.isJoiningShare}
         canImportToLibrary={
           !(

@@ -10,7 +10,10 @@ import {
   Users,
 } from 'lucide-react';
 import type { AppSettings } from '../../types/models';
-import type { GoogleAuthState } from '../../drive/googleAuth';
+import {
+  isDriveUsable,
+  type GoogleAuthState,
+} from '../../drive/googleAuth';
 import { getDriveFolderWebUrl } from '../../drive/shareUtils';
 import { useConfirm } from '../../components/ConfirmDialogContext';
 import { FieldHeaderWithHelp } from '../../components/InfoTip';
@@ -157,7 +160,7 @@ export const DriveSyncSettingsSection: React.FC<
         </div>
 
         <div className="drive-actions-row">
-          {authState.status === 'connected' ? (
+          {isDriveUsable(authState) ? (
             <>
               <button
                 type="button"
@@ -273,7 +276,7 @@ export const DriveSyncSettingsSection: React.FC<
                     id="share-existing-books-btn"
                     disabled={isSyncing}
                     onClick={() => {
-                      if (authState.status !== 'connected') {
+                      if (!isDriveUsable(authState)) {
                         onConnectDrive();
                         return;
                       }
@@ -305,7 +308,7 @@ export const DriveSyncSettingsSection: React.FC<
                     }}
                   >
                     <Share2 size={14} />
-                    {authState.status !== 'connected'
+                    {!isDriveUsable(authState)
                       ? `Reconnect to Share ${unsharedPersonalBooksCount} Personal ${unsharedPersonalBooksCount === 1 ? 'Book' : 'Books'}`
                       : `Share ${unsharedPersonalBooksCount} Personal ${unsharedPersonalBooksCount === 1 ? 'Book' : 'Books'} to Library`}
                   </button>
@@ -375,7 +378,7 @@ export const DriveSyncSettingsSection: React.FC<
           </div>
         </div>
 
-        {authState.status === 'connected' && (
+        {isDriveUsable(authState) && (
           <div className="drive-actions-row">
             <button
               type="button"

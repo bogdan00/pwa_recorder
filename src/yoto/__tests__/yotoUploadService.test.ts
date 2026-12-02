@@ -354,5 +354,109 @@ describe('yotoUploadService', () => {
       'Chapter 1 (Moved Second)',
     ]);
   });
+
+  it('uses canonical audioMime table (.aac -> audio/aac), preserves hydrated cloud_only chapter fields, sanitizes filenames, and falls back to book-cover for non-ASCII iconSlug', async () => {
+    expect(normalizeAudioContentType('', 'aac')).toBe('audio/aac');
+    expect(normalizeAudioContentType('audio/x-wav', 'wav')).toBe('audio/wav');
+    expect(normalizeAudioContentType('audio/mp3', 'mp3')).toBe('audio/mpeg');
+    expect(normalizeAudioContentType('audio/x-m4a', 'm4a')).toBe('audio/mp4');
+
+    const book = makeBook({
+      id: 'book-yoto-hydrate',
+      title: 'Приключения', // pure non-ASCII -> iconSlug must fall back to 'book-cover'
+      hasCover: true,
+    });
+    const cloudRec = makeRec({
+      id: 'rec-yoto-cloud',
+      projectId: book.id,
+      name: 'Chapter 1: Wild / Forest?',
+      durationMs: 0,
+      peaks: [],
+      syncStatus: 'cloud_only',
+    });
+    await putProject(book);
+    await putProjectCover(book.id, new Blob(['fake-jpg'], { type: 'image/jpeg' }));
+    await putRecording(cloudRec);
+
+    let capturedIconUrl = '';
+    let capturedAudioFilename = '';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/media/coverImage/user/me/upload')) {
+        return new Response(
+          JSON.stringify({ coverImage: { mediaUrl: 'https://yoto.cdn/cover.jpg' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/media/displayIcons/user/me/upload')) {
+        capturedIconUrl = url;
+        return new Response(
+          JSON.stringify({ displayIcon: { mediaId: 'icon-1' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/media/transcode/audio/uploadUrl')) {
+        capturedAudioFilename = new URL(url).searchParams.get('filename') || '';
+        return new Response(
+          JSON.stringify({ upload: { uploadUrl: 'https://s3.yoto/up', uploadId: 'up-1' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://s3.yoto/up')) {
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/media/upload/up-1/transcoded')) {
+        return new Response(
+          JSON.stringify({
+            transcode: {
+              transcodedSha256: 'sha-hydrated-1',
+              transcodedInfo: { duration: 12, fileSize: 1000, format: 'aac', channels: 'mono' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/content')) {
+        return new Response(
+          JSON.stringify({ card: { cardId: 'card-hydrated-1', title: book.title } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await uploadBookToYoto({
+      project: book,
+      recordings: [cloudRec],
+      loudnorm: false,
+      ensureRecordingBlob: async (r) => {
+        const blob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/mp4' });
+        await putRecordingBlob(r.id, blob);
+        // Simulate downloadCloudRecording hydrating syncStatus, durationMs, peaks & name
+        await putRecording({
+          ...r,
+          name: 'Hydrated: Chapter / 1',
+          durationMs: 12345,
+          peaks: [0.4, 0.7],
+          syncStatus: 'synced',
+        });
+        return blob;
+      },
+    });
+
+    // Non-ASCII title fell back cleanly to 'book-cover' instead of '-'
+    expect(capturedIconUrl).toContain('filename=book-cover');
+    // Filename was sanitized (no ':' or '/')
+    expect(capturedAudioFilename).toBe('Hydrated Chapter 1.m4a');
+
+    // Hydrated recording fields MUST be preserved alongside Yoto cache!
+    const [savedRec] = await listProjectRecordings(book.id);
+    expect(savedRec.syncStatus).toBe('synced');
+    expect(savedRec.durationMs).toBe(12345);
+    expect(savedRec.peaks).toEqual([0.4, 0.7]);
+    expect(savedRec.name).toBe('Hydrated: Chapter / 1');
+    expect(savedRec.yotoTranscodedSha256).toBe('sha-hydrated-1');
+  });
 });
 

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ActiveDraft, BookProject, PlaybackProgress, Recording } from '../../types/models';
 import {
+  deleteProject,
   getPlaybackProgress,
   getProject,
   getProjectCover,
@@ -14,6 +15,7 @@ import {
   putProjectCover,
   putRecording,
   resetDbConnectionForTests,
+  saveDraftChunk,
   saveDraftMeta,
 } from '../db';
 import {
@@ -363,5 +365,127 @@ describe('bookMerge domain helpers & atomic IndexedDB merge', () => {
     expect(finalRecs[1].recordedBy).toBe('Mom');
     expect(finalRecs[1].syncStatus).toBe('pending_upload');
     expect(await getRecordingBlob('rec-offline-wife')).toBeDefined();
+  });
+
+  it('respects Primary deletedRecordingIds tombstones and cleans up orphaned blobs during applyBookMergeRedirectsLocally', async () => {
+    await putProject(
+      makeBook({
+        id: 'book-primary-tomb',
+        title: 'Matilda',
+        deletedRecordingIds: ['rec-deleted-remote'],
+        driveFolderId: 'folder-p',
+      }),
+    );
+    await putProject(
+      makeBook({
+        id: 'book-secondary-stale',
+        title: 'Matilda',
+        driveFolderId: 'folder-s',
+      }),
+    );
+    await putRecording(
+      makeRec({
+        id: 'rec-deleted-remote',
+        projectId: 'book-secondary-stale',
+        name: 'Already Deleted Chapter',
+        orderIndex: 0,
+        syncStatus: 'synced',
+      }),
+      new Blob(['stale-blob-to-clean'], { type: 'audio/mp4' }),
+    );
+
+    const absorbed = await applyBookMergeRedirectsLocally(
+      {
+        'book-secondary-stale': {
+          secondaryProjectId: 'book-secondary-stale',
+          intoProjectId: 'book-primary-tomb',
+          mergedAt: 4000,
+        },
+      },
+      { hasLinkedDrive: true, now: 5000 },
+    );
+
+    expect(absorbed.absorbedProjectIds).toEqual(['book-secondary-stale']);
+    expect(absorbed.reparentedChapterCount).toBe(0);
+    // Deleted chapter MUST NOT resurrect, and its orphaned audio blob MUST be cleaned up!
+    expect(await listProjectRecordings('book-primary-tomb')).toHaveLength(0);
+    expect(await getRecordingBlob('rec-deleted-remote')).toBeUndefined();
+    expect((await getProject('book-primary-tomb'))?.deletedRecordingIds).toEqual([
+      'rec-deleted-remote',
+    ]);
+  });
+
+  it('preserves Primary driveFileName on shifted chronological chapters so Drive renames them, and deleteProject cascade-deletes drafts', async () => {
+    await putProject(
+      makeBook({
+        id: 'book-shift-p',
+        title: 'Shift Primary',
+        driveFolderId: 'folder-shift-p',
+        updatedAt: 2000,
+      }),
+    );
+    await putProject(
+      makeBook({
+        id: 'book-shift-s',
+        title: 'Shift Secondary',
+        driveFolderId: 'folder-shift-s',
+        updatedAt: 1500,
+      }),
+    );
+    await putRecording(
+      makeRec({
+        id: 'rec-p-later',
+        projectId: 'book-shift-p',
+        name: 'Chapter Two',
+        orderIndex: 0,
+        driveFileId: 'drive-p-later',
+        driveFileName: '01 - Chapter Two.m4a',
+        createdAt: 2000,
+        updatedAt: 2000,
+      }),
+    );
+    await putRecording(
+      makeRec({
+        id: 'rec-s-earlier',
+        projectId: 'book-shift-s',
+        name: 'Chapter One',
+        orderIndex: 0,
+        driveFileId: 'drive-s-earlier',
+        driveFileName: '01 - Chapter One.m4a',
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    );
+
+    await mergeBooksLocally('book-shift-p', 'book-shift-s', {
+      chapterOrder: 'chronological',
+      hasLinkedDrive: true,
+      now: 3000,
+    });
+
+    const merged = await listProjectRecordings('book-shift-p');
+    expect(merged.map((r) => r.id)).toEqual(['rec-s-earlier', 'rec-p-later']);
+    // Shifted Primary chapter keeps its old Drive filename (`01 - Chapter Two.m4a`)
+    // so pushProjectToDrive detects `driveFileName !== '02 - Chapter Two.m4a'` and renames it!
+    expect(merged[1].orderIndex).toBe(1);
+    expect(merged[1].driveFileName).toBe('01 - Chapter Two.m4a');
+
+    // deleteProject cascade-deletes associated drafts & draftChunks
+    const draft: ActiveDraft = {
+      id: 'draft-to-delete',
+      projectId: 'book-shift-p',
+      sampleRate: 48000,
+      channels: 1,
+      totalFrames: 48000,
+      chunkCount: 1,
+      peaks: [0.3],
+      updatedAt: 3100,
+    };
+    await saveDraftMeta(draft);
+    await saveDraftChunk('draft-to-delete', 0, new Float32Array([0.1, 0.2, 0.3]));
+    expect(await listDrafts()).toHaveLength(1);
+
+    await deleteProject('book-shift-p');
+    expect(await listDrafts()).toHaveLength(0);
   });
 });

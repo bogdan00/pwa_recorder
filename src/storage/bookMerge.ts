@@ -24,6 +24,8 @@ export interface MergeBooksOptions {
   coverSource?: 'primary' | 'secondary';
   yotoLinkSource?: 'primary' | 'secondary';
   hasLinkedDrive?: boolean;
+  /** When true (sync-time redirect absorption), never resurrect chapters already tombstoned on Primary. */
+  respectTargetTombstones?: boolean;
   now?: number;
 }
 
@@ -418,11 +420,16 @@ export function combineMergedChapters(
       ? rekeyYotoFingerprintOnTimestampChange(rec, nextUpdatedAt)
       : rec.yotoSourceFingerprint;
 
+    const nextDriveFileName =
+      rec.driveFileId && !pendingDriveCopyFromFileId && rec.driveFileName
+        ? rec.driveFileName
+        : desiredDriveName;
+
     return {
       ...rec,
       projectId: primaryId,
       orderIndex: index,
-      driveFileName: desiredDriveName,
+      driveFileName: nextDriveFileName,
       pendingDriveCopyFromFileId,
       yotoSourceFingerprint: nextYotoFingerprint,
       syncStatus: nextSyncStatus,
@@ -525,10 +532,18 @@ export async function mergeBooksLocally(
         primary.syncStatus === 'pending_upload',
     );
 
+  const primaryDeletedSet = new Set(primary.deletedRecordingIds ?? []);
+  const droppedTombstonedSecondaryRecs = options.respectTargetTombstones
+    ? secondaryRecs.filter((r) => primaryDeletedSet.has(r.id))
+    : [];
+  const survivingSecondaryRecs = options.respectTargetTombstones
+    ? secondaryRecs.filter((r) => !primaryDeletedSet.has(r.id))
+    : secondaryRecs;
+
   const mergedRecs = combineMergedChapters(
     primaryId,
     primaryRecs,
-    secondaryRecs,
+    survivingSecondaryRecs,
     chapterOrder,
     now,
     {
@@ -573,7 +588,9 @@ export async function mergeBooksLocally(
       ? secondary.coverMimeType
       : primary.coverMimeType,
     coverUpdatedAt: useSecondaryCover ? now : primary.coverUpdatedAt,
-    driveCoverFileId: useSecondaryCover ? undefined : primary.driveCoverFileId,
+    // Keep primary.driveCoverFileId intact so Drive updates cover.jpg in place
+    // instead of creating a duplicate cover.jpg file inside Primary's folder.
+    driveCoverFileId: primary.driveCoverFileId,
     isShared: Boolean(primary.isShared || secondary.isShared),
     deletedRecordingIds: mergedDeletedIds.length ? mergedDeletedIds : undefined,
     yotoCardId: nextYotoCardId,
@@ -619,6 +636,8 @@ export async function mergeBooksLocally(
       'projects',
       'projectCovers',
       'recordings',
+      'recordingBlobs',
+      'recordingMasters',
       'playbackProgress',
       'drafts',
       'bookMerges',
@@ -636,6 +655,13 @@ export async function mergeBooksLocally(
 
   for (const rec of mergedRecs) {
     await tx.objectStore('recordings').put(rec);
+  }
+  for (const dropped of droppedTombstonedSecondaryRecs) {
+    if (!survivingRecIds.has(dropped.id)) {
+      await tx.objectStore('recordings').delete(dropped.id);
+      await tx.objectStore('recordingBlobs').delete(dropped.id);
+      await tx.objectStore('recordingMasters').delete(dropped.id);
+    }
   }
 
   if (mergedProgress) {
@@ -700,7 +726,10 @@ export async function applyBookMergeRedirectsLocally(
         listDrafts(),
       ]);
     const primaryIds = new Set(primaryRecs.map((r) => r.id));
-    const newlyMoved = secondaryRecs.filter((r) => !primaryIds.has(r.id)).length;
+    const targetDeletedSet = new Set(target.deletedRecordingIds ?? []);
+    const newlyMoved = secondaryRecs.filter(
+      (r) => !primaryIds.has(r.id) && !targetDeletedSet.has(r.id),
+    ).length;
     const secondaryDrafts = drafts.filter((d) => d.projectId === project.id);
 
     // If read-only or nothing new to push to Drive, absorb cleanly without bumping Primary's syncStatus
@@ -715,16 +744,47 @@ export async function applyBookMergeRedirectsLocally(
         primaryProg,
         secondaryProg,
       );
+      const mergedDeletedIds = Array.from(
+        new Set([
+          ...(target.deletedRecordingIds ?? []),
+          ...(project.deletedRecordingIds ?? []),
+        ]),
+      )
+        .filter((id) => !primaryIds.has(id))
+        .sort();
       const inheritYoto = !target.yotoCardId && Boolean(project.yotoCardId);
+      const inheritAuthor = !target.author.trim() && Boolean(project.author.trim());
+      const inheritDesc =
+        !target.description.trim() && Boolean(project.description.trim());
+      const tombstonesChanged =
+        mergedDeletedIds.length !== (target.deletedRecordingIds?.length ?? 0);
+
       const tx = db.transaction(
-        ['projects', 'projectCovers', 'recordings', 'playbackProgress', 'drafts'],
+        [
+          'projects',
+          'projectCovers',
+          'recordings',
+          'recordingBlobs',
+          'recordingMasters',
+          'playbackProgress',
+          'drafts',
+        ],
         'readwrite',
       );
-      if (inheritYoto) {
+      if (inheritYoto || inheritAuthor || inheritDesc || tombstonesChanged) {
         const updatedTarget: BookProject = {
           ...target,
-          yotoCardId: project.yotoCardId,
-          yotoLastSyncedAt: project.yotoLastSyncedAt,
+          ...(inheritAuthor ? { author: project.author } : {}),
+          ...(inheritDesc ? { description: project.description } : {}),
+          ...(inheritYoto
+            ? {
+                yotoCardId: project.yotoCardId,
+                yotoLastSyncedAt: project.yotoLastSyncedAt,
+              }
+            : {}),
+          ...(mergedDeletedIds.length
+            ? { deletedRecordingIds: mergedDeletedIds }
+            : {}),
         };
         await tx.objectStore('projects').put(updatedTarget);
         projectById.set(canonicalId, updatedTarget);
@@ -738,6 +798,8 @@ export async function applyBookMergeRedirectsLocally(
       for (const rec of secondaryRecs) {
         if (!primaryIds.has(rec.id)) {
           await tx.objectStore('recordings').delete(rec.id);
+          await tx.objectStore('recordingBlobs').delete(rec.id);
+          await tx.objectStore('recordingMasters').delete(rec.id);
         }
       }
       for (const draft of secondaryDrafts) {
@@ -752,6 +814,7 @@ export async function applyBookMergeRedirectsLocally(
     const res = await mergeBooksLocally(canonicalId, project.id, {
       chapterOrder: 'append',
       hasLinkedDrive: options?.hasLinkedDrive ?? true,
+      respectTargetTombstones: true,
       now: options?.now,
     });
     projectById.set(canonicalId, res.primaryProject);

@@ -3,14 +3,19 @@ import type {
   Recording,
   YotoTranscodedMeta,
 } from '../types/models';
+import { resolveCanonicalUploadContentType } from '../audio/audioMime';
+import { preparePlayableAudioBlob } from '../player/playbackBlob';
 import {
+  getProject,
   getProjectCover,
+  getRecording,
   getRecordingBlob,
   putProject,
   putRecording,
+  putRecordingBlob,
 } from '../storage/db';
 import { blobToArrayBuffer } from '../utils/blob';
-import { formatBookNarrators } from '../utils/format';
+import { formatBookNarrators, sanitizeFileName } from '../utils/format';
 import {
   YOTO_DEFAULT_TRACK_ICON,
   type YotoCardPayload,
@@ -111,30 +116,7 @@ export function normalizeAudioContentType(
   mimeType: string | undefined,
   extension: string,
 ): string {
-  const clean = (mimeType || '').split(';')[0].trim().toLowerCase();
-  if (clean && clean !== 'application/octet-stream') {
-    if (clean === 'audio/x-m4a' || clean === 'audio/m4a') {
-      return 'audio/mp4';
-    }
-    return clean;
-  }
-  switch (extension.toLowerCase()) {
-    case 'm4a':
-    case 'aac':
-      return 'audio/mp4';
-    case 'mp3':
-      return 'audio/mpeg';
-    case 'wav':
-      return 'audio/wav';
-    case 'webm':
-      return 'audio/webm';
-    case 'ogg':
-      return 'audio/ogg';
-    case 'flac':
-      return 'audio/flac';
-    default:
-      return 'audio/mp4';
-  }
+  return resolveCanonicalUploadContentType(mimeType, extension);
 }
 
 export function validateYotoMyoLimits(
@@ -273,8 +255,10 @@ export async function uploadBookToYoto(
         // Best-effort: convert the book cover into a 16x16 Yoto LED matrix icon
         try {
           const iconSlug =
-            project.title.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 40) ||
-            'book-cover';
+            project.title
+              .replace(/[^a-zA-Z0-9_-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 40) || 'book-cover';
           bookCoverIconRef = await uploadDisplayIcon(
             coverBlob,
             iconSlug,
@@ -305,7 +289,7 @@ export async function uploadBookToYoto(
     let totalFileSizeBytes = 0;
 
     for (let i = 0; i < ordered.length; i += 1) {
-      const rec = ordered[i];
+      let rec = ordered[i];
       if (signal?.aborted) {
         throw new DOMException('Upload cancelled', 'AbortError');
       }
@@ -327,12 +311,23 @@ export async function uploadBookToYoto(
             reusedCount,
           });
           blob = await ensureRecordingBlob(rec);
+          // Re-read the recording from IndexedDB because `downloadCloudRecording`
+          // may have hydrated `syncStatus: 'synced'`, `durationMs`, `peaks`, and `name`.
+          rec = (await getRecording(rec.id)) ?? rec;
+          ordered[i] = rec;
         }
 
         if (!blob) {
           throw new Error(
             `Audio file for "${rec.name}" is not available locally. Sync or download it first.`,
           );
+        }
+
+        // Run the same canonical MIME + iOS 26 ESDS repair pipeline as playback
+        const prepared = await preparePlayableAudioBlob(blob, rec);
+        blob = prepared.blob;
+        if (prepared.repaired) {
+          await putRecordingBlob(rec.id, blob).catch(() => {});
         }
 
         onProgress?.({
@@ -345,7 +340,8 @@ export async function uploadBookToYoto(
         });
 
         const sha256 = await computeBlobSha256Hex(blob);
-        const filename = `${rec.name || `chapter-${i + 1}`}.${rec.extension || 'm4a'}`;
+        const safeBaseName = sanitizeFileName(rec.name, `chapter-${i + 1}`);
+        const filename = `${safeBaseName}.${rec.extension || 'm4a'}`;
         const { uploadUrl, uploadId } = await getAudioUploadUrl({
           sha256,
           filename,
@@ -391,11 +387,15 @@ export async function uploadBookToYoto(
           ),
         };
 
-        // Persist cached Yoto SHA-256 on chapter so future updates skip re-uploading
+        // Re-read latest recording right before persisting Yoto cache so we never
+        // overwrite hydrated metadata or concurrent updates with a stale snapshot.
+        const latestRec = (await getRecording(rec.id)) ?? rec;
+        rec = latestRec;
+        ordered[i] = latestRec;
         await putRecording({
-          ...rec,
+          ...latestRec,
           yotoTranscodedSha256: transcodedSha256,
-          yotoSourceFingerprint: buildChapterYotoFingerprint(rec, loudnorm),
+          yotoSourceFingerprint: buildChapterYotoFingerprint(latestRec, loudnorm),
           yotoTranscodedMeta: transcodedMeta,
         });
 
@@ -485,8 +485,9 @@ export async function uploadBookToYoto(
     const saved = await savePlaylist(payload, signal);
     const now = Date.now();
 
+    const latestProject = (await getProject(project.id)) ?? project;
     await putProject({
-      ...project,
+      ...latestProject,
       yotoCardId: saved.cardId,
       yotoLastSyncedAt: now,
     });

@@ -279,7 +279,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   };
 
   const driveDotTone =
-    authState.status === 'connected'
+    authState.status === 'connected' ||
+    (authState.status === 'expired' && authState.hasPersistentRefresh)
       ? 'connected'
       : authState.isRefreshing || authState.status === 'expired'
         ? 'attention'
