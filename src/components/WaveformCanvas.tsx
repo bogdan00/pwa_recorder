@@ -6,6 +6,7 @@ import './WaveformCanvas.css';
 interface WaveformCanvasProps {
   engine?: RecordingEngine;
   peaks: number[];
+  chimeMarkersMs?: readonly number[];
   durationMs: number;
   playheadMs: number;
   phase: StudioPhase;
@@ -125,9 +126,12 @@ function buildHaloSprite(): HTMLCanvasElement | null {
   }
 }
 
+const EMPTY_CHIME_MARKERS: readonly number[] = [];
+
 export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   engine,
   peaks,
+  chimeMarkersMs = EMPTY_CHIME_MARKERS,
   durationMs,
   playheadMs,
   phase,
@@ -157,6 +161,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   const propsRef = useRef({
     engine,
     peaks,
+    chimeMarkersMs,
     durationMs,
     playheadMs,
     phase,
@@ -167,6 +172,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   propsRef.current = {
     engine,
     peaks,
+    chimeMarkersMs,
     durationMs,
     playheadMs,
     phase,
@@ -301,6 +307,8 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     const activePhase: StudioPhase = useLive ? live!.phase : p.phase;
     const activeDurationMs = useLive ? live!.durationMs : p.durationMs;
     const activePeaks = useLive ? live!.peaks : p.peaks;
+    const activeChimeMarkers =
+      (useLive ? live!.chimeMarkersMs : p.chimeMarkersMs) ?? EMPTY_CHIME_MARKERS;
     const rawPlayheadMs = useLive ? live!.playheadMs : p.playheadMs;
     const rawLiveLevel = useLive ? live!.liveLevel : p.liveLevel;
     const perfNow = nowPerfMs();
@@ -604,6 +612,35 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
       }
     }
 
+    // 4b. Batched page-turn chime markers (subtle golden hairline + top diamond/dot cap)
+    if (activeChimeMarkers.length > 0) {
+      ctx.strokeStyle = colors.playhead;
+      ctx.fillStyle = colors.playhead;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      let hasVisibleChime = false;
+      for (let m = 0; m < activeChimeMarkers.length; m += 1) {
+        const markerSec = activeChimeMarkers[m] / 1000;
+        const x = centerX + (markerSec - playheadSec) * pps;
+        if (x < -8 || x > width + 8) continue;
+        ctx.moveTo(x, rulerHeight + 1);
+        ctx.lineTo(x, waveBottom);
+        hasVisibleChime = true;
+      }
+      if (hasVisibleChime) {
+        ctx.stroke();
+        ctx.beginPath();
+        for (let m = 0; m < activeChimeMarkers.length; m += 1) {
+          const markerSec = activeChimeMarkers[m] / 1000;
+          const x = centerX + (markerSec - playheadSec) * pps;
+          if (x < -8 || x > width + 8) continue;
+          ctx.moveTo(x + 3.2, rulerHeight + 2);
+          ctx.arc(x, rulerHeight + 2, 3.2, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+    }
+
     // Live input halo right at center playhead while recording (cached offscreen radial sprite)
     if (activePhase === 'recording') {
       const liveRadius = (6 + Math.min(1, displayLiveLevel * 1.4) * 20) * 1.6;
@@ -744,7 +781,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   useEffect(() => {
     if (paused || phase === 'recording' || phase === 'playing') return;
     drawFrame(nowPerfMs(), false);
-  }, [durationMs, liveLevel, peaks, phase, playheadMs, zoom, paused, drawFrame]);
+  }, [chimeMarkersMs, durationMs, liveLevel, peaks, phase, playheadMs, zoom, paused, drawFrame]);
 
   // Pointer drag-to-scrub handlers (touch + mouse)
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {

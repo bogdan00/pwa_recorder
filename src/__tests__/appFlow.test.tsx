@@ -21,6 +21,7 @@ class FakeRecordingEngine extends RecordingEngine {
     playheadMs: 0,
     liveLevel: 0,
     peaks: [],
+    chimeMarkersMs: [],
     canUndoTrim: false,
     activeDeviceLabel: 'Shure MV7 USB',
     actualSampleRate: 48000,

@@ -7,6 +7,7 @@ interface TruncateUndoSnapshot {
   chunks: Float32Array[];
   totalFrames: number;
   peaks: number[];
+  chimeMarkersMs: number[];
 }
 
 /**
@@ -23,6 +24,7 @@ export class PcmTimeline {
   private chunks: Float32Array[] = [];
   private totalFrames = 0;
   private peaks: number[] = [];
+  private chimeMarkersMs: number[] = [];
   private undoSnapshot: TruncateUndoSnapshot | null = null;
   private pendingFadeInFrames = 0;
   private isTailFaded = false;
@@ -43,6 +45,15 @@ export class PcmTimeline {
 
   getPeaks(): number[] {
     return this.peaks;
+  }
+
+  getChimeMarkersMs(): readonly number[] {
+    return this.chimeMarkersMs;
+  }
+
+  addChimeMarker(ms: number): void {
+    const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+    this.chimeMarkersMs.push(safeMs);
   }
 
   canUndoTruncate(): boolean {
@@ -141,6 +152,7 @@ export class PcmTimeline {
     this.chunks = [];
     this.totalFrames = 0;
     this.peaks = [];
+    this.chimeMarkersMs = [];
     this.undoSnapshot = null;
     this.pendingFadeInFrames = 0;
     this.isTailFaded = false;
@@ -187,6 +199,7 @@ export class PcmTimeline {
       chunks: this.chunks.map((c) => c.slice()),
       totalFrames: this.totalFrames,
       peaks: this.peaks.slice(),
+      chimeMarkersMs: this.chimeMarkersMs.slice(),
     };
 
     const nextChunks: Float32Array[] = [];
@@ -232,6 +245,7 @@ export class PcmTimeline {
     this.peaks = this.peaks.slice(0, expectedPeakCount);
 
     const newDurationMs = this.getDurationMs();
+    this.chimeMarkersMs = this.chimeMarkersMs.filter((ms) => ms <= newDurationMs);
     return {
       trimmedMs: Math.max(0, previousDurationMs - newDurationMs),
       newDurationMs,
@@ -243,6 +257,7 @@ export class PcmTimeline {
     this.chunks = this.undoSnapshot.chunks;
     this.totalFrames = this.undoSnapshot.totalFrames;
     this.peaks = this.undoSnapshot.peaks;
+    this.chimeMarkersMs = this.undoSnapshot.chimeMarkersMs;
     this.undoSnapshot = null;
     this.pendingFadeInFrames = 0;
     this.isTailFaded = false;

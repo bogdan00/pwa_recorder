@@ -112,6 +112,7 @@ describe('Tier 2 Z3 SMT Proofs: Software AGC, Soft-Limiter & Quality Monitor Lat
         const threshold = ctx.Real.val(AUDIO_DSP_CONTRACT.softClipThreshold);
         const ceiling = ctx.Real.val(AUDIO_DSP_CONTRACT.softClipCeiling);
         const peakCeiling = ctx.Real.val(AUDIO_DSP_CONTRACT.agcPeakCeiling);
+        const chimePeak = ctx.Real.val(AUDIO_DSP_CONTRACT.pageTurnChimeTargetPeak);
         const headroom = ceiling.sub(threshold);
 
         const x = ctx.Real.const('x');
@@ -128,12 +129,14 @@ describe('Tier 2 Z3 SMT Proofs: Software AGC, Soft-Limiter & Quality Monitor Lat
         return {
           premises: [tanhVal.ge(0), tanhVal.le(1)],
           conclusion: ctx.And(
-            // Strict headroom separation: AGC peak ceiling sits strictly below soft-clip knee
+            // Strict headroom separation: page-turn chime < AGC peak ceiling < soft-clip knee < -1 dBFS ceiling
+            chimePeak.gt(0),
+            chimePeak.lt(peakCeiling),
             peakCeiling.lt(threshold),
             threshold.lt(ceiling),
             // Exact 1:1 identity below knee
             ctx.Implies(absX.le(threshold), y.eq(x)),
-            // True-peak ceiling invariant for all x ∈ ℝ
+            // True-peak ceiling invariant for all x ∈ ℝ (including mic + overlapping chimes)
             absY.le(ceiling),
           ),
         };

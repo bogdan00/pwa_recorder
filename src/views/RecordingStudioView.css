@@ -382,6 +382,110 @@
   border-color: hsla(2 68% 56% / 0.25);
 }
 
+/* Tactile Page-turn ding bell button (mirrors Stop ergonomics in left thumb slot) */
+.chime-btn-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chime-btn {
+  position: relative;
+  width: var(--btn-stop-size);
+  height: var(--btn-stop-size);
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--border-strong);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-sm);
+  touch-action: manipulation;
+  transition:
+    transform 140ms var(--ease-spring),
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
+}
+
+.chime-btn:hover:not(:disabled) {
+  background: var(--bg-elevated-hover);
+  border-color: var(--accent-amber-border);
+  color: var(--accent-amber);
+}
+
+.chime-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.chime-btn--live {
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber-border);
+  color: var(--accent-amber);
+}
+
+.chime-btn--live:hover:not(:disabled) {
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber);
+  color: var(--accent-amber);
+}
+
+.chime-btn--ringing {
+  background: var(--accent-amber);
+  border-color: var(--accent-amber);
+  color: var(--ink-inverse);
+  transform: scale(1.06);
+}
+
+.chime-btn--ringing .chime-btn__icon {
+  animation: chime-bell-shake 380ms var(--ease-out);
+}
+
+.chime-btn__badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-amber);
+  color: var(--ink-inverse);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+  border: 2px solid var(--bg-canvas);
+  pointer-events: none;
+}
+
+@keyframes chime-bell-shake {
+  0% {
+    transform: rotate(0deg);
+  }
+  20% {
+    transform: rotate(-16deg);
+  }
+  45% {
+    transform: rotate(14deg);
+  }
+  70% {
+    transform: rotate(-8deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chime-btn--ringing .chime-btn__icon {
+    animation: none;
+  }
+}
+
 .studio-warning-banner {
   display: flex;
   align-items: flex-start;

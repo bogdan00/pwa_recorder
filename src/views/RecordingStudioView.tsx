@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bell,
   Check,
   Mic,
   Moon,
@@ -119,6 +120,11 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
   const [blackoutActive, setBlackoutActive] = useState(false);
   const [blackoutWakeArmed, setBlackoutWakeArmed] = useState(false);
   const blackoutWakeTimerRef = useRef<number | null>(null);
+
+  // Page-turn chime visual ring feedback
+  const [chimeRinging, setChimeRinging] = useState(false);
+  const [chimePreviewCount, setChimePreviewCount] = useState(0);
+  const chimeRingTimerRef = useRef<number | null>(null);
 
   // Modals & non-blocking live quality monitor sheet
   const [qualityReport, setQualityReport] =
@@ -298,6 +304,9 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
       if (blackoutWakeTimerRef.current !== null) {
         window.clearTimeout(blackoutWakeTimerRef.current);
       }
+      if (chimeRingTimerRef.current !== null) {
+        window.clearTimeout(chimeRingTimerRef.current);
+      }
       if (earlyAbortRef.current) {
         earlyAbortRef.current.abort();
         earlyAbortRef.current = null;
@@ -305,6 +314,71 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
       saveTransientIdRef.current = null;
     };
   }, []);
+
+  const triggerChimeVisualPulse = useCallback(() => {
+    setChimeRinging(true);
+    if (chimeRingTimerRef.current !== null) {
+      window.clearTimeout(chimeRingTimerRef.current);
+    }
+    chimeRingTimerRef.current = window.setTimeout(() => {
+      chimeRingTimerRef.current = null;
+      setChimeRinging(false);
+    }, 420);
+  }, []);
+
+  const handlePageTurnChime = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const currentPhase = engine.getSnapshot().phase;
+    if (currentPhase === 'recording') {
+      const triggered = engine.triggerPageTurnChime();
+      if (triggered) {
+        triggerChimeVisualPulse();
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate(15);
+          }
+        } catch {
+          // Haptic vibration optional
+        }
+      }
+    } else if (currentPhase === 'idle') {
+      triggerChimeVisualPulse();
+      setChimePreviewCount((c) => c + 1);
+      void engine.previewPageTurnChime();
+    }
+  }, [triggerChimeVisualPulse]);
+
+  useEffect(() => {
+    if (saveOpen || confirmExitOpen || qualitySheetOpen || blackoutActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      if (e.key !== 'd' && e.key !== 'D') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const phase = engineRef.current?.getSnapshot().phase;
+      if (phase === 'recording' || phase === 'idle') {
+        e.preventDefault();
+        handlePageTurnChime();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    blackoutActive,
+    confirmExitOpen,
+    handlePageTurnChime,
+    qualitySheetOpen,
+    saveOpen,
+  ]);
 
   const handleBlackoutTap = () => {
     if (blackoutWakeArmed) {
@@ -776,6 +850,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
           <WaveformCanvas
             engine={engineRef.current ?? undefined}
             peaks={snap.peaks}
+            chimeMarkersMs={snap.chimeMarkersMs}
             durationMs={snap.durationMs}
             playheadMs={snap.playheadMs}
             phase={snap.phase}
@@ -973,7 +1048,7 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
 
         {/* Bottom Thumb-Zone Transport Deck: BIG Start/Pause + Smaller Stop */}
         <footer className="studio-deck">
-          {/* Left slot: Discard (only when paused with audio) */}
+          {/* Left slot: Discard (when paused with audio) or Page-turn ding bell (when READY or REC) */}
           <div className="studio-deck__slot">
             {snap.phase === 'paused' && snap.durationMs > 0 ? (
               <>
@@ -986,6 +1061,45 @@ export const RecordingStudioView: React.FC<RecordingStudioViewProps> = ({
                   <Trash2 size={18} />
                 </button>
                 <span className="studio-deck__label">Discard</span>
+              </>
+            ) : snap.phase === 'idle' || snap.phase === 'recording' ? (
+              <>
+                <div className="chime-btn-wrap">
+                  <button
+                    type="button"
+                    id="page-turn-chime-btn"
+                    data-testid="page-turn-chime-btn"
+                    data-chime-count={String(snap.chimeMarkersMs.length)}
+                    data-chime-preview-count={String(chimePreviewCount)}
+                    data-chime-ringing={chimeRinging ? 'true' : 'false'}
+                    className={`chime-btn ${snap.phase === 'recording' ? 'chime-btn--live' : ''} ${chimeRinging ? 'chime-btn--ringing' : ''}`}
+                    onClick={handlePageTurnChime}
+                    aria-label={
+                      snap.phase === 'recording'
+                        ? 'Insert page-turn ding into recording'
+                        : 'Preview page-turn ding sound'
+                    }
+                    title={
+                      snap.phase === 'recording'
+                        ? 'Insert page-turn ding (D)'
+                        : 'Preview page-turn ding (D)'
+                    }
+                  >
+                    <Bell size={20} className="chime-btn__icon" />
+                    {snap.phase === 'recording' && snap.chimeMarkersMs.length > 0 && (
+                      <span
+                        className="chime-btn__badge"
+                        data-testid="page-turn-chime-count"
+                        aria-hidden="true"
+                      >
+                        {snap.chimeMarkersMs.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                <span className="studio-deck__label">
+                  {snap.phase === 'recording' ? 'Page ding' : 'Test ding'}
+                </span>
               </>
             ) : (
               <span className="studio-deck__label">&nbsp;</span>

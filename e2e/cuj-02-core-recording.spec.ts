@@ -233,4 +233,78 @@ test.describe('CUJ-02: Core Audio Recording — Start, Live Waveform, Pause, Saf
     await page.locator('#big-record-pause-btn').click();
     await expect(page.locator('.studio-status-pill')).toHaveText('PAUSED');
   });
+
+  test('previews the Yoto-style page-turn ding when READY and inserts studio-mixed chimes into live recording without interrupting capture', async ({
+    page,
+  }) => {
+    await page.goto('./');
+    await createBook(page, { title: 'Goodnight Moon', author: 'Margaret Wise Brown' });
+
+    await page.locator('#record-chapter-btn').click();
+    await expect(page.getByTestId('recording-studio-view')).toBeVisible();
+    await expect(page.locator('.studio-status-pill')).toHaveText('READY');
+
+    // 1. In READY state, tactile "Test ding" button is visible in left thumb slot and previews cleanly
+    const chimeBtn = page.getByTestId('page-turn-chime-btn');
+    await expect(chimeBtn).toBeVisible();
+    await expect(chimeBtn).toHaveAttribute('aria-label', 'Preview page-turn ding sound');
+    await expect(chimeBtn).toHaveAttribute('data-chime-count', '0');
+    await expect(chimeBtn).toHaveAttribute('data-chime-preview-count', '0');
+
+    await chimeBtn.click();
+    await expect(chimeBtn).toHaveAttribute('data-chime-preview-count', '1');
+    // Previewing does not leave READY or increment recorded take chime count
+    await expect(page.locator('.studio-status-pill')).toHaveText('READY');
+    await expect(chimeBtn).toHaveAttribute('data-chime-count', '0');
+
+    // 2. Start recording -> Page ding button switches to live recording mode
+    await page.locator('#big-record-pause-btn').click();
+    await expect(page.locator('.studio-status-pill')).toHaveText('REC');
+    await expect(chimeBtn).toBeVisible();
+    await expect(chimeBtn).toHaveAttribute('aria-label', 'Insert page-turn ding into recording');
+
+    await waitForStudioTimer(
+      page,
+      (sec) => sec >= 0.4,
+      'recording should advance before first page turn ding',
+    );
+
+    // Trigger first page-turn ding via button tap
+    await chimeBtn.click();
+    await expect(chimeBtn).toHaveAttribute('data-chime-count', '1');
+    await expect(page.getByTestId('page-turn-chime-count')).toHaveText('1');
+
+    await waitForStudioTimer(
+      page,
+      (sec) => sec >= 0.9,
+      'recording should keep advancing smoothly after first ding',
+    );
+
+    // Trigger second page-turn ding via keyboard shortcut ('D')
+    await page.keyboard.press('d');
+    await expect(chimeBtn).toHaveAttribute('data-chime-count', '2');
+    await expect(page.getByTestId('page-turn-chime-count')).toHaveText('2');
+    await expect(page.locator('.studio-status-pill')).toHaveText('REC');
+
+    // 3. Pause immediately after second ding -> Discard returns in left slot, chime tail flushes cleanly
+    await page.locator('#big-record-pause-btn').click();
+    await expect(page.locator('.studio-status-pill')).toHaveText('PAUSED');
+    await expect(chimeBtn).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Discard current recording' })).toBeVisible();
+    await expect(page.getByTestId('studio-quality-pill')).toBeVisible();
+
+    // 4. Stop and save chapter cleanly, and verify it persists across reload
+    await page.locator('#small-stop-btn').click();
+    await expect(page.locator('#recording-name-input')).toBeVisible();
+    await page.locator('#recording-name-input').fill('Read-Along with Chimes');
+    await page.locator('#confirm-save-recording-btn').click();
+
+    await expect(
+      page.locator('.rec-card__title', { hasText: 'Read-Along with Chimes' }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.locator('.rec-card__title', { hasText: 'Read-Along with Chimes' }),
+    ).toBeVisible();
+  });
 });

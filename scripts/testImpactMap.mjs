@@ -101,6 +101,7 @@ export const JOURNEY_IMPACT_RULES = [
     label: 'CUJ-02/03/07 Core Recording, Scrub/Punch-In & Quality',
     patterns: [
       'src/audio/recordingEngine.ts',
+      'src/audio/pageTurnChime.ts',
       'src/audio/pcmTimeline.ts',
       'src/audio/pcmCapture.ts',
       'src/audio/trackProcessorCapture.ts',
@@ -141,6 +142,7 @@ export const JOURNEY_IMPACT_RULES = [
       'src/audio/__tests__/backgroundCaptureKeepalive.test.ts',
       'src/audio/__tests__/encoder.test.ts',
       'src/audio/__tests__/inputStrip.test.ts',
+      'src/audio/__tests__/pageTurnChime.test.ts',
       'src/audio/__tests__/pcmCapture.test.ts',
       'src/audio/__tests__/pcmTimeline.test.ts',
       'src/audio/__tests__/recordingEngine.test.ts',

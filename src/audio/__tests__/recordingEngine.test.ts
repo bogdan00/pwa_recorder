@@ -506,4 +506,259 @@ describe('RecordingEngine.trimToPlayhead', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('mixes page-turn chimes cleanly during MediaStreamTrackProcessor recording with zero output AudioContext, flushes tail on pause, and preserves markers across trim/undo', async () => {
+    const { loadDraftChunks } = await import('../../storage/db');
+    let audioCtxCreated = 0;
+
+    class MockAudioContext {
+      sampleRate = 48000;
+      state: AudioContextState = 'running';
+      destination = { kind: 'destination' };
+      resume = vi.fn(async () => {
+        this.state = 'running';
+      });
+      suspend = vi.fn(async () => {
+        this.state = 'suspended';
+      });
+      close = vi.fn(async () => {
+        this.state = 'closed';
+      });
+      constructor() {
+        audioCtxCreated += 1;
+      }
+      createBuffer = vi.fn((channels: number, length: number, sampleRate: number) => ({
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        copyToChannel: vi.fn(),
+      }));
+      createBufferSource = vi.fn(() => ({
+        buffer: null as unknown,
+        onended: null as (() => void) | null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+      }));
+    }
+
+    const makeSilentFrame = (tsUs: number) => ({
+      format: 'f32-planar',
+      sampleRate: 48000,
+      numberOfFrames: 480, // 10ms @ 48kHz
+      numberOfChannels: 1,
+      timestamp: tsUs,
+      duration: 10_000,
+      copyTo: (dest: BufferSource) => {
+        const out =
+          dest instanceof Float32Array
+            ? dest
+            : new Float32Array(
+                (dest as ArrayBufferView).buffer,
+                (dest as ArrayBufferView).byteOffset,
+                (dest as ArrayBufferView).byteLength / 4,
+              );
+        out.fill(0);
+      },
+      close: vi.fn(),
+    });
+
+    let controllerRef: ReadableStreamDefaultController<ReturnType<typeof makeSilentFrame>> | null =
+      null;
+    class MockMSTP {
+      readable: ReadableStream<ReturnType<typeof makeSilentFrame>>;
+      discardedFrames = 0;
+      constructor() {
+        this.readable = new ReadableStream({
+          start(controller) {
+            controllerRef = controller;
+          },
+        });
+      }
+    }
+
+    const fakeTrack = {
+      kind: 'audio',
+      label: 'Test Mic',
+      readyState: 'live',
+      stop: vi.fn(),
+      getSettings: () => ({ deviceId: 'default', sampleRate: 48000, channelCount: 1 }),
+    };
+    const getUserMedia = vi.fn().mockResolvedValue({
+      getTracks: () => [fakeTrack],
+      getAudioTracks: () => [fakeTrack],
+    });
+    const originalMediaDevices = navigator.mediaDevices;
+
+    vi.stubGlobal('AudioContext', MockAudioContext);
+    vi.stubGlobal('MediaStreamTrackProcessor', MockMSTP);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    try {
+      const engine = new RecordingEngine('book-chime-test');
+
+      // Triggering live chime while idle is a strict no-op
+      expect(engine.triggerPageTurnChime()).toBe(false);
+
+      await engine.startOrResumeFromEnd(
+        { deviceId: 'default', deviceLabel: 'Default Mic' },
+        { ...DEFAULT_AUDIO_QUALITY, sampleRate: 48000 },
+        false,
+      );
+
+      // Push 100ms of silent mic audio (10 x 10ms frames)
+      for (let i = 0; i < 10; i += 1) {
+        controllerRef!.enqueue(makeSilentFrame(i * 10_000));
+      }
+      for (let t = 0; t < 10; t += 1) await Promise.resolve();
+
+      // Trigger page-turn chime while recording
+      expect(engine.triggerPageTurnChime()).toBe(true);
+      // Previewing chime while recording MUST be rejected (zero duplex AudioContext!)
+      expect(await engine.previewPageTurnChime()).toBe(false);
+      expect(audioCtxCreated).toBe(0);
+      expect(engine.getCaptureBackendDiagnostics().outputCtxRunning).toBe(false);
+      expect(engine.getSnapshot().chimeMarkersMs).toHaveLength(1);
+
+      // Push only 60ms of audio after triggering chime, then immediately Pause!
+      for (let i = 10; i < 16; i += 1) {
+        controllerRef!.enqueue(makeSilentFrame(i * 10_000));
+      }
+      for (let t = 0; t < 10; t += 1) await Promise.resolve();
+
+      await engine.pause();
+
+      // Pause must have flushed the remaining ~620ms of the 680ms chime tail cleanly!
+      const snapAfterPause = engine.getSnapshot();
+      expect(snapAfterPause.durationMs).toBeGreaterThanOrEqual(750);
+      expect(snapAfterPause.chimeMarkersMs).toHaveLength(1);
+
+      // Verify actual PCM in timeline contains clear chime energy (> 0.25 peak)
+      const internals = engine as unknown as { timeline: PcmTimeline };
+      const [samples] = internals.timeline.extractChannelData();
+      let maxAbs = 0;
+      for (let i = 0; i < samples.length; i += 1) {
+        const a = Math.abs(samples[i]);
+        if (a > maxAbs) maxAbs = a;
+      }
+      expect(maxAbs).toBeGreaterThan(0.25);
+
+      // Verify persisted draft in IndexedDB also includes the chime PCM!
+      const draftChunks = await loadDraftChunks(snapAfterPause.draftId!);
+      expect(draftChunks.length).toBeGreaterThan(0);
+      let draftPeak = 0;
+      for (const chunk of draftChunks) {
+        for (let i = 0; i < chunk.length; i += 1) {
+          const a = Math.abs(chunk[i]);
+          if (a > draftPeak) draftPeak = a;
+        }
+      }
+      expect(draftPeak).toBeGreaterThan(0.25);
+
+      // Scrub before the chime marker -> Stop here trims marker -> Undo restores marker!
+      engine.seekToMs(20);
+      await engine.trimToPlayhead();
+      expect(engine.getSnapshot().chimeMarkersMs).toHaveLength(0);
+      await engine.undoLastTrim();
+      expect(engine.getSnapshot().chimeMarkersMs).toHaveLength(1);
+
+      await engine.dispose();
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+    }
+  });
+
+  it('previews the page-turn chime audibly when READY and stops preview cleanly when recording starts', async () => {
+    const startedSources: Array<{ start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }> = [];
+    const suspendSpy = vi.fn(async function (this: { state: AudioContextState }) {
+      this.state = 'suspended';
+    });
+
+    class MockAudioContext {
+      sampleRate = 48000;
+      state: AudioContextState = 'running';
+      destination = { kind: 'destination' };
+      resume = vi.fn(async () => {
+        this.state = 'running';
+      });
+      suspend = suspendSpy;
+      close = vi.fn(async () => {
+        this.state = 'closed';
+      });
+      createBuffer = vi.fn((channels: number, length: number, sampleRate: number) => ({
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        copyToChannel: vi.fn(),
+      }));
+      createBufferSource = vi.fn(() => {
+        const src = {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        startedSources.push(src);
+        return src;
+      });
+    }
+
+    class MockMSTP {
+      readable = new ReadableStream({});
+      discardedFrames = 0;
+    }
+
+    const fakeTrack = {
+      kind: 'audio',
+      label: 'Test Mic',
+      readyState: 'live',
+      stop: vi.fn(),
+      getSettings: () => ({ deviceId: 'default', sampleRate: 48000, channelCount: 1 }),
+    };
+    const originalMediaDevices = navigator.mediaDevices;
+    vi.stubGlobal('AudioContext', MockAudioContext);
+    vi.stubGlobal('MediaStreamTrackProcessor', MockMSTP);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({
+          getTracks: () => [fakeTrack],
+          getAudioTracks: () => [fakeTrack],
+        }),
+      },
+    });
+
+    try {
+      const engine = new RecordingEngine('book-chime-preview');
+      expect(await engine.previewPageTurnChime()).toBe(true);
+      expect(startedSources).toHaveLength(1);
+      expect(startedSources[0].start).toHaveBeenCalledWith(0);
+
+      // Starting recording stops active preview chime and suspends AudioContext for TrackProcessor
+      await engine.startOrResumeFromEnd(
+        { deviceId: 'default', deviceLabel: 'Default Mic' },
+        DEFAULT_AUDIO_QUALITY,
+        false,
+      );
+      expect(startedSources[0].stop).toHaveBeenCalled();
+      expect(suspendSpy).toHaveBeenCalled();
+      expect(engine.getCaptureBackendDiagnostics().outputCtxRunning).toBe(false);
+
+      await engine.dispose();
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+    }
+  });
 });

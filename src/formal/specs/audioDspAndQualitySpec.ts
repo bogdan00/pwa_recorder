@@ -23,6 +23,7 @@ import {
   SOFTWARE_AGC_PEAK_CEILING,
   SOFTWARE_AGC_TARGET_RMS,
 } from '../../audio/inputStrip';
+import { PAGE_TURN_CHIME_TARGET_PEAK } from '../../audio/pageTurnChime';
 import {
   MAX_GLITCH_LOG_ENTRIES,
   type QualitySeverity,
@@ -35,6 +36,7 @@ import {
 export const AUDIO_DSP_CONTRACT = {
   softClipThreshold: SOFT_CLIP_THRESHOLD,
   softClipCeiling: SOFT_CLIP_CEILING,
+  pageTurnChimeTargetPeak: PAGE_TURN_CHIME_TARGET_PEAK,
   agcInitialGain: SOFTWARE_AGC_INITIAL_GAIN,
   agcMinGain: SOFTWARE_AGC_MIN_GAIN,
   agcMaxGain: SOFTWARE_AGC_MAX_GAIN,

@@ -24,7 +24,11 @@ import {
 } from '../specs/audioDspAndQualitySpec';
 
 describe('Tier 1 Formal Proofs: Audio DSP Stability & Quality Monitor Lattice', () => {
-  it('verifies strict headroom ordering: agcPeakCeiling < softClipThreshold < softClipCeiling < 1.0', () => {
+  it('verifies strict headroom ordering: 0 < pageTurnChimeTargetPeak < agcPeakCeiling < softClipThreshold < softClipCeiling < 1.0', () => {
+    expect(AUDIO_DSP_CONTRACT.pageTurnChimeTargetPeak).toBeGreaterThan(0);
+    expect(AUDIO_DSP_CONTRACT.pageTurnChimeTargetPeak).toBeLessThan(
+      AUDIO_DSP_CONTRACT.agcPeakCeiling,
+    );
     expect(AUDIO_DSP_CONTRACT.agcPeakCeiling).toBeLessThan(
       AUDIO_DSP_CONTRACT.softClipThreshold,
     );

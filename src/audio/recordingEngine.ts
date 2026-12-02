@@ -20,6 +20,13 @@ import {
 } from './inputStrip';
 import { encodeAudio, type EncodedAudioResult } from './nativeEncoder';
 import {
+  type ActiveChimeCursor,
+  drainRemainingChimesToInterleavedPcm,
+  MAX_CONCURRENT_CHIMES,
+  mixChimesIntoInterleavedPcm,
+  synthesizePageTurnChime,
+} from './pageTurnChime';
+import {
   attachPcmCapture,
   type PcmCaptureHandle,
   teardownPcmCapture,
@@ -48,6 +55,7 @@ export interface StudioSnapshot {
   playheadMs: number;
   liveLevel: number;
   peaks: number[];
+  chimeMarkersMs: number[];
   canUndoTrim: boolean;
   activeDeviceLabel: string;
   actualSampleRate: number;
@@ -62,6 +70,7 @@ export interface LiveWaveformState {
   playheadMs: number;
   liveLevel: number;
   peaks: readonly number[];
+  chimeMarkersMs: readonly number[];
   lastChunkPerfMs: number;
   isLiveClockActive: boolean;
 }
@@ -91,6 +100,7 @@ const DRAFT_FLUSH_SECONDS = 5;
 const LIVE_TIME_EMIT_INTERVAL_MS = 65; // ~15 Hz direct timer DOM updates (zero React re-renders)
 const CAPTURE_WATCHDOG_INTERVAL_MS = 2000;
 const EMPTY_PEAKS: readonly number[] = [];
+const EMPTY_CHIME_MARKERS: readonly number[] = [];
 
 function nowPerfMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -160,6 +170,10 @@ export class RecordingEngine {
   private previewStartCtxTime = 0;
   private previewStartOffsetMs = 0;
   private previewRafId: number | null = null;
+
+  // Page-turn chime live PCM mixer queue & READY audible preview source
+  private activeChimes: ActiveChimeCursor[] = [];
+  private chimePreviewSource: AudioBufferSourceNode | null = null;
 
   // Crash-safe IndexedDB chunk accumulator
   private pendingPersistBuffers: Float32Array[] = [];
@@ -256,6 +270,9 @@ export class RecordingEngine {
       playheadMs: this.playheadMs,
       liveLevel: this.liveLevel,
       peaks: this.timeline?.getPeaks() ?? [],
+      chimeMarkersMs: this.timeline
+        ? this.timeline.getChimeMarkersMs().slice()
+        : [],
       canUndoTrim: this.timeline?.canUndoTruncate() ?? false,
       activeDeviceLabel: this.activeDeviceLabel,
       actualSampleRate: this.timeline?.sampleRate ?? 44100,
@@ -296,6 +313,9 @@ export class RecordingEngine {
       playheadMs,
       liveLevel: this.liveLevel,
       peaks: this.timeline ? this.timeline.getPeaks() : EMPTY_PEAKS,
+      chimeMarkersMs: this.timeline
+        ? this.timeline.getChimeMarkersMs()
+        : EMPTY_CHIME_MARKERS,
       lastChunkPerfMs: this.lastChunkPerfMs,
       isLiveClockActive,
     };
@@ -432,6 +452,61 @@ export class RecordingEngine {
     return ok;
   }
 
+  /**
+   * Queues a sample-accurate Yoto-style storybook page-turn chime directly into
+   * the live recording PCM timeline (only while actively recording).
+   *
+   * Never opens or resumes an output AudioContext during live capture, preserving
+   * zero duplex contention (`zero_duplex_output_during_track_processor`) and
+   * eliminating acoustic speaker-to-mic double-ding bleed.
+   */
+  triggerPageTurnChime(): boolean {
+    if (this.phase !== 'recording' || !this.timeline) {
+      return false;
+    }
+    const samples = synthesizePageTurnChime(this.timeline.sampleRate);
+    if (this.activeChimes.length >= MAX_CONCURRENT_CHIMES) {
+      this.activeChimes.shift();
+    }
+    this.activeChimes.push({ samples, offsetFrames: 0 });
+    this.timeline.addChimeMarker(this.timeline.getDurationMs());
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Audibly previews the synthesized Yoto-style page-turn chime when not actively
+   * recording (e.g., READY state before tapping Record).
+   * Strictly forbidden during active recording to preserve zero-duplex invariants.
+   */
+  async previewPageTurnChime(): Promise<boolean> {
+    if (this.phase === 'recording') {
+      return false;
+    }
+    const myEpoch = this.captureEpoch;
+    this.stopChimePreview();
+    const ctx = await this.ensureAudioContext(this.timeline?.sampleRate);
+    // Re-check after async resume in case recording/discard/dispose started mid-await
+    if (myEpoch !== this.captureEpoch || (this.phase as StudioPhase) === 'recording') {
+      return false;
+    }
+    const samples = synthesizePageTurnChime(ctx.sampleRate);
+    const buffer = ctx.createBuffer(1, samples.length, ctx.sampleRate);
+    buffer.copyToChannel(new Float32Array(samples), 0);
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    this.chimePreviewSource = source;
+    source.onended = () => {
+      if (this.chimePreviewSource === source) {
+        this.chimePreviewSource = null;
+      }
+    };
+    source.start(0);
+    return true;
+  }
+
   async pause(): Promise<void> {
     this.captureEpoch += 1;
     if (this.phase !== 'recording') return;
@@ -439,6 +514,20 @@ export class RecordingEngine {
     this.qualityMonitor.flush();
     this.recordSessionPerfTelemetry();
     this.teardownMicCapture();
+    // If a page-turn chime was tapped right before Pause, finish rendering its decay
+    // cleanly into the timeline & draft buffer so it never cuts off mid-ring.
+    if (this.timeline && this.activeChimes.length > 0) {
+      const tail = drainRemainingChimesToInterleavedPcm(
+        this.timeline.channels,
+        this.timeline.sampleRate,
+        this.activeChimes,
+      );
+      if (tail) {
+        this.timeline.appendFrames(tail.pcm, tail.peaks);
+        this.pendingPersistBuffers.push(tail.pcm);
+        this.pendingPersistSamples += tail.pcm.length;
+      }
+    }
     // Apply 15ms raised-cosine tail fade-out and arm 15ms fade-in for click-free Resume
     this.timeline?.markPauseBoundary();
     this.liveLevel = 0;
@@ -476,6 +565,7 @@ export class RecordingEngine {
       await this.pause();
     }
 
+    this.stopChimePreview();
     this.stopPreviewPlayback();
 
     const durationMs = this.timeline.getDurationMs();
@@ -651,6 +741,7 @@ export class RecordingEngine {
 
   async discard(): Promise<void> {
     this.captureEpoch += 1;
+    this.stopChimePreview();
     this.stopPreviewPlayback();
     this.teardownMicCapture();
     await this.releaseWakeLock();
@@ -668,6 +759,8 @@ export class RecordingEngine {
 
   async dispose(): Promise<void> {
     this.captureEpoch += 1;
+    this.stopChimePreview();
+    this.activeChimes = [];
     this.stopPreviewPlayback();
     this.teardownMicCapture();
     this.qualityMonitor.dispose();
@@ -682,6 +775,8 @@ export class RecordingEngine {
   }
 
   private resetInternalState(): void {
+    this.stopChimePreview();
+    this.activeChimes = [];
     this.timeline = null;
     this.draftId = null;
     this.phase = 'idle';
@@ -1002,6 +1097,7 @@ export class RecordingEngine {
     quality: AudioQualitySettings,
   ): Promise<StartRecordingFeedback> {
     const myEpoch = ++this.captureEpoch;
+    this.stopChimePreview();
     this.captureWarning = null;
     const targetChannels: ChannelCountOption =
       this.timeline?.channels ?? quality.channels;
@@ -1342,20 +1438,39 @@ export class RecordingEngine {
         this.updateAutoGain(interleaved, frames / this.timeline.sampleRate);
       }
     }
-    this.timeline.appendFrames(interleaved, peaks);
-    this.playheadMs = this.timeline.getDurationMs();
-    this.liveLevel = Math.min(1, Math.max(0, liveLevel || 0));
-    this.lastChunkPerfMs = now;
 
-    // Feed off-main-thread Dedicated Web Worker quality monitor (batched at ~500 ms)
+    // Feed unmodified microphone audio to the off-main-thread quality monitor so
+    // synthetic page-turn chimes never distort speech SNR/click/bandwidth checks.
     this.qualityMonitor.pushChunk(interleaved, {
       compressorReductionDb: compReductionDb,
       timestampGapsDelta: tsGapsDelta,
     });
 
-    // Buffer for crash-safe 5-second IndexedDB flushes
-    this.pendingPersistBuffers.push(interleaved);
-    this.pendingPersistSamples += interleaved.length;
+    // Mix any active page-turn chime(s) non-destructively into timeline & draft PCM
+    let timelinePcm = interleaved;
+    let timelinePeaks = peaks;
+    let displayLevel = liveLevel;
+    if (this.activeChimes.length > 0) {
+      const mixed = mixChimesIntoInterleavedPcm(
+        interleaved,
+        this.timeline.channels,
+        this.timeline.sampleRate,
+        this.activeChimes,
+        peaks.length > 0 ? peaks.length : undefined,
+      );
+      timelinePcm = mixed.pcm;
+      timelinePeaks = mixed.peaks;
+      displayLevel = Math.max(liveLevel || 0, mixed.liveLevel);
+    }
+
+    this.timeline.appendFrames(timelinePcm, timelinePeaks);
+    this.playheadMs = this.timeline.getDurationMs();
+    this.liveLevel = Math.min(1, Math.max(0, displayLevel || 0));
+    this.lastChunkPerfMs = now;
+
+    // Buffer mixed PCM (including chimes) for crash-safe 5-second IndexedDB flushes
+    this.pendingPersistBuffers.push(timelinePcm);
+    this.pendingPersistSamples += timelinePcm.length;
     const flushThreshold =
       this.timeline.sampleRate * this.timeline.channels * DRAFT_FLUSH_SECONDS;
 
@@ -1414,6 +1529,19 @@ export class RecordingEngine {
         this.timeline.getDurationMs(),
         this.previewStartOffsetMs + elapsedMs,
       );
+    }
+  }
+
+  private stopChimePreview(): void {
+    if (this.chimePreviewSource) {
+      try {
+        this.chimePreviewSource.onended = null;
+        this.chimePreviewSource.stop();
+        this.chimePreviewSource.disconnect();
+      } catch {
+        // Ignore if already stopped
+      }
+      this.chimePreviewSource = null;
     }
   }
 
