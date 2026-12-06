@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bug, Cloud, Mic, SlidersHorizontal, X } from 'lucide-react';
+import { Bug, Cloud, History, Mic, SlidersHorizontal, X } from 'lucide-react';
 import type { AppSettings, OnDeviceAsrModelTier } from '../types/models';
 import {
   type AudioInputDeviceInfo,
@@ -15,6 +15,7 @@ import {
 import type { GoogleAuthState } from '../drive/googleAuth';
 import type { YotoAuthState } from '../yoto/yotoAuth';
 import { useMicTest } from '../hooks/useMicTest';
+import type { SettingsTab } from '../navigation/appHistory';
 import type { PwaInstallState } from '../pwa/installPrompt';
 import type {
   CheckForUpdateResult,
@@ -33,6 +34,7 @@ import {
   subscribeModelDownloadState,
 } from '../ai/whisperWorkerClient';
 import { AppearanceDefaultsSection } from './settings/AppearanceDefaultsSection';
+import { ChangelogSettingsSection } from './settings/ChangelogSettingsSection';
 import { DeviceSettingsSection } from './settings/DeviceSettingsSection';
 import { DiagnosticsSettingsSection } from './settings/DiagnosticsSettingsSection';
 import { DriveSyncSettingsSection } from './settings/DriveSyncSettingsSection';
@@ -41,7 +43,7 @@ import { StorageAppSection } from './settings/StorageAppSection';
 import { YotoSettingsSection } from './settings/YotoSettingsSection';
 import './SettingsSheet.css';
 
-export type SettingsTab = 'recording' | 'drive' | 'app' | 'debug';
+export type { SettingsTab };
 
 interface SettingsSheetProps {
   open: boolean;
@@ -88,6 +90,7 @@ const SETTINGS_TABS: Array<{
   { id: 'recording', label: 'Recording', icon: <Mic size={15} /> },
   { id: 'drive', label: 'Drive', icon: <Cloud size={15} /> },
   { id: 'app', label: 'App', icon: <SlidersHorizontal size={15} /> },
+  { id: 'changelog', label: 'Changelog', icon: <History size={15} /> },
   { id: 'debug', label: 'Debug', icon: <Bug size={15} /> },
 ];
 
@@ -332,21 +335,23 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                   className={`settings-tab ${selected ? 'settings-tab--active' : ''}`}
                   onClick={() => handleSelectTab(tab.id)}
                 >
-                  {tab.icon}
-                  <span>{tab.label}</span>
-                  {tab.id === 'drive' && driveDotTone && (
-                    <span
-                      className={`settings-tab__dot settings-tab__dot--${driveDotTone}`}
-                      aria-hidden="true"
-                    />
-                  )}
-                  {tab.id === 'app' && pwaUpdateState?.updateReady && (
-                    <span
-                      className="settings-tab__dot settings-tab__dot--attention"
-                      data-testid="settings-tab-app-update-dot"
-                      aria-hidden="true"
-                    />
-                  )}
+                  <span className="settings-tab__icon">
+                    {tab.icon}
+                    {tab.id === 'drive' && driveDotTone && (
+                      <span
+                        className={`settings-tab__dot settings-tab__dot--${driveDotTone}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    {tab.id === 'app' && pwaUpdateState?.updateReady && (
+                      <span
+                        className="settings-tab__dot settings-tab__dot--attention"
+                        data-testid="settings-tab-app-update-dot"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </span>
+                  <span className="settings-tab__label">{tab.label}</span>
                 </button>
               );
             })}
@@ -483,6 +488,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               />
             </>
           )}
+
+          {activeTab === 'changelog' && <ChangelogSettingsSection />}
 
           {activeTab === 'debug' && (
             <DiagnosticsSettingsSection

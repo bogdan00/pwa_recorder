@@ -39,14 +39,21 @@ export const SETTINGS_TAB_CODE: Readonly<Record<SettingsTab, number>> = {
   drive: 1,
   app: 2,
   debug: 3,
+  changelog: 4,
 };
 
-const CODE_TO_TAB: readonly SettingsTab[] = ['recording', 'drive', 'app', 'debug'];
+const CODE_TO_TAB: readonly SettingsTab[] = [
+  'recording',
+  'drive',
+  'app',
+  'debug',
+  'changelog',
+];
 
 export interface SettingsFormalState {
   /** Whether Studio Settings sheet is open. */
   readonly open: boolean;
-  /** Currently active segmented tab (recording | drive | app | debug). */
+  /** Currently active segmented tab (recording | drive | app | changelog | debug). */
   readonly tab: SettingsTab;
   /** Whether the collapsible "Advanced Audio & Input Gain" panel is expanded. */
   readonly advancedOpen: boolean;
@@ -64,6 +71,7 @@ export type SettingsAction =
   | 'switch_recording'
   | 'switch_drive'
   | 'switch_app'
+  | 'switch_changelog'
   | 'switch_debug'
   | 'toggle_advanced'
   | 'start_mic_test'
@@ -79,6 +87,7 @@ export const SETTINGS_ACTIONS: readonly SettingsAction[] = [
   'switch_recording',
   'switch_drive',
   'switch_app',
+  'switch_changelog',
   'switch_debug',
   'toggle_advanced',
   'start_mic_test',
@@ -148,15 +157,16 @@ const REC = E.int(SETTINGS_TAB_CODE.recording);
 const DRIVE = E.int(SETTINGS_TAB_CODE.drive);
 const APP = E.int(SETTINGS_TAB_CODE.app);
 const DEBUG = E.int(SETTINGS_TAB_CODE.debug);
+const CHANGELOG = E.int(SETTINGS_TAB_CODE.changelog);
 
 /**
- * The 8 Safety Invariants (□ Inv) defined ONCE as Expression IR ASTs.
+ * The 9 Safety Invariants (□ Inv) defined ONCE as Expression IR ASTs.
  * Evaluated by Tier 1 BFS & Conformance, AND compiled verbatim into Z3 by Tier 2!
  */
 export const SETTINGS_INVARIANT_IR: readonly SettingsInvariantIr[] = [
   {
     name: 'valid_tab_enum',
-    expr: E.and(E.ge(S.tab, REC), E.le(S.tab, DEBUG)),
+    expr: E.and(E.ge(S.tab, REC), E.le(S.tab, CHANGELOG)),
   },
   {
     name: 'open_count_non_negative',
@@ -206,7 +216,7 @@ export interface SettingsTransitionIr {
 }
 
 /**
- * All 13 Transitions defined ONCE as declarative Expression IR ASTs.
+ * All 14 Transitions defined ONCE as declarative Expression IR ASTs.
  * Both Tier 1 and Tier 2 execute/compile these exact records.
  */
 export const SETTINGS_TRANSITIONS_IR: Readonly<
@@ -257,6 +267,15 @@ export const SETTINGS_TRANSITIONS_IR: Readonly<
     guard: E.and(S.open, E.not(S.themeSwitcherOpen), E.neq(S.tab, APP)),
     next: {
       tab: APP,
+      advancedOpen: E.bool(false),
+      micTestActive: E.bool(false),
+    },
+  },
+  switch_changelog: {
+    name: 'switch_changelog',
+    guard: E.and(S.open, E.not(S.themeSwitcherOpen), E.neq(S.tab, CHANGELOG)),
+    next: {
+      tab: CHANGELOG,
       advancedOpen: E.bool(false),
       micTestActive: E.bool(false),
     },
@@ -384,6 +403,10 @@ export const SETTINGS_REACHABILITY_GOALS: readonly ReachabilityGoal<SettingsForm
     {
       name: 'can_open_standalone_theme_switcher_from_library',
       check: (s) => !s.open && s.themeSwitcherOpen && !s.micTestActive,
+    },
+    {
+      name: 'can_browse_changelog_tab',
+      check: (s) => s.open && s.tab === 'changelog' && !s.micTestActive,
     },
     {
       name: 'can_close_cleanly_after_multiple_sessions',

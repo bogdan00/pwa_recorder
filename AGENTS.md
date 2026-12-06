@@ -22,6 +22,7 @@ StoryTape separates **what users experience** ([`cuj/`](./cuj/README.md)) from *
 2. **Always perform an ongoing Prevention & Verification Audit on every feature or bug fix.**
    - Never stop at patching a single symptom. On **every** task, explicitly ask and act on:
      - **CUJs (`cuj/`)**: Does user-visible behavior, telemetry, or an edge case need updated acceptance criteria?
+     - **In-App Changelog (`src/views/settings/changelogContent.ts`)**: For user-facing features, improvements, or notable bug fixes, add a concise, plain-language highlight to the newest release entry (no raw git hashes or internal jargon).
      - **ADRs (`adr/`)**: Did we introduce, tighten, or supersede a system invariant or architectural contract?
      - **Formal Verification & Control-Plane Conformance (`src/formal/`)**: Does this change touch state-machine transitions, React orchestration hooks (`useDriveSync`, `useMicTest`, etc.), async cancellation, CRDT/merge rules (including library-level multi-book redirects), bounded numeric/DSP invariants, or safety/non-interference guards that should be proven via Tier 1 BFS + `verifyConformance` (binding against **real mounted hooks/components**, not only pure reducers) and/or Tier 2 Z3 SMT?
      - **Crash / Suspension / Phase-Split Partial-Failure Fault Injection**:

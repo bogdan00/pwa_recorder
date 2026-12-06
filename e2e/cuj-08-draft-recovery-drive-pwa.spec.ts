@@ -1295,4 +1295,59 @@ test.describe('CUJ-08: Draft Recovery, Google Drive Two-Way Sync & Subpath PWA I
         driveFileId: 'drive-recovered-audio-1',
       });
   });
+
+  test('displays human-readable backfilled Changelog tab with offline category filters and zero tab clipping on compact phones', async ({
+    page,
+  }) => {
+    await page.goto('./');
+    await page.locator('#open-settings-btn').click();
+    await expect(page.getByTestId('settings-sheet')).toBeVisible();
+
+    // All 5 tabs fit cleanly inside the segmented bar with zero clipping/overflow even at 360px
+    const tabIds = ['recording', 'drive', 'app', 'changelog', 'debug'] as const;
+    for (const id of tabIds) {
+      const tab = page.getByTestId(`settings-tab-${id}`);
+      await expect(tab).toBeVisible();
+      const labelEl = tab.locator('.settings-tab__label');
+      const fitsCleanly = await labelEl.evaluate(
+        (el) => el.scrollWidth <= el.clientWidth + 1,
+      );
+      expect(fitsCleanly, `settings-tab-${id} label must not truncate`).toBe(true);
+    }
+
+    // Open Changelog tab and verify backfilled release history & current build version
+    await page.getByTestId('settings-tab-changelog').click();
+    await expect(page.getByTestId('settings-tab-changelog')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.getByTestId('settings-changelog-section')).toBeVisible();
+    await expect(page.getByTestId('changelog-current-version')).toHaveText(
+      /^v\d{4}_\d{2}_\d{2}_\d{2}_\d{2}$/,
+    );
+    await expect(page.getByTestId('changelog-latest-badge')).toHaveText('Latest');
+    await expect(page.getByTestId('changelog-release-2026-12-06')).toContainText(
+      'Faster Live Sync, Upload Recovery & Changelog',
+    );
+    await expect(page.getByTestId('changelog-release-2026-11-19')).toContainText(
+      'Introducing StoryTape',
+    );
+
+    // Filter to Fixed entries only, then back to All
+    await page.getByTestId('changelog-filter-fixed').click();
+    await expect(page.getByTestId('changelog-filter-fixed')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(page.getByTestId('changelog-release-2026-11-19')).toHaveCount(0);
+    await expect(
+      page.locator('[data-changelog-category="new"]'),
+    ).toHaveCount(0);
+    expect(
+      await page.locator('[data-changelog-category="fixed"]').count(),
+    ).toBeGreaterThan(0);
+
+    await page.getByTestId('changelog-filter-all').click();
+    await expect(page.getByTestId('changelog-release-2026-11-19')).toBeVisible();
+  });
 });

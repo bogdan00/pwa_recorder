@@ -330,4 +330,47 @@ describe('SettingsSheet reorganization', () => {
     await user.click(applyBtn);
     expect(onApplyPwaUpdate).toHaveBeenCalledTimes(1);
   });
+
+  it('renders the backfilled human-readable Changelog tab with Latest badge, build version, and category filters', async () => {
+    const user = userEvent.setup();
+    renderSettingsSheet();
+
+    const changelogTab = screen.getByTestId('settings-tab-changelog');
+    expect(changelogTab).toHaveAttribute('aria-selected', 'false');
+
+    await user.click(changelogTab);
+    expect(changelogTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('settings-changelog-section')).toBeInTheDocument();
+    expect(screen.getByTestId('changelog-current-version')).toHaveTextContent(
+      /^v\d{4}_\d{2}_\d{2}_\d{2}_\d{2}$/,
+    );
+    expect(screen.getByTestId('changelog-latest-badge')).toHaveTextContent(
+      'Latest',
+    );
+
+    // Backfilled history spans from latest release back to Introducing StoryTape
+    expect(screen.getByTestId('changelog-release-2026-12-06')).toBeInTheDocument();
+    expect(screen.getByTestId('changelog-release-2026-11-19')).toHaveTextContent(
+      /Introducing StoryTape/,
+    );
+
+    // Category filter: Fixed hides releases without fixes (e.g., initial launch)
+    await user.click(screen.getByTestId('changelog-filter-fixed'));
+    expect(screen.getByTestId('changelog-filter-fixed')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(
+      screen.queryByTestId('changelog-release-2026-11-19'),
+    ).not.toBeInTheDocument();
+    const fixedItems = document.querySelectorAll('[data-changelog-category]');
+    expect(fixedItems.length).toBeGreaterThan(0);
+    for (const el of Array.from(fixedItems)) {
+      expect(el.getAttribute('data-changelog-category')).toBe('fixed');
+    }
+
+    // Returning to All restores full backfilled history
+    await user.click(screen.getByTestId('changelog-filter-all'));
+    expect(screen.getByTestId('changelog-release-2026-11-19')).toBeInTheDocument();
+  });
 });

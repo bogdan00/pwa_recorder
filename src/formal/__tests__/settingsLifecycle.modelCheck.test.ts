@@ -189,13 +189,13 @@ describe('Tier 1 Formal Proofs: Studio Settings Modal, Tabs, Disclosure & Mic Te
     vi.restoreAllMocks();
   });
 
-  it('exhaustively BFS model-checks 100% of reachable Settings lifecycle states against all 9 safety invariants & 5 reachability goals', () => {
+  it('exhaustively BFS model-checks 100% of reachable Settings lifecycle states against all 9 safety invariants & 6 reachability goals', () => {
     const lts = createSettingsLifecycleLts(2);
     const cert = modelCheck(lts);
 
     expect(cert.statesExplored).toBeGreaterThanOrEqual(20);
     expect(cert.transitionsExplored).toBeGreaterThanOrEqual(50);
-    expect(cert.reachedGoals).toHaveLength(5);
+    expect(cert.reachedGoals).toHaveLength(6);
   });
 
   it('proves 100%-state positive + negative conformance (verifyConformance) against the real mounted SettingsSheet + ThemeSwitcherSheet + useMicTest', async () => {
@@ -231,6 +231,12 @@ describe('Tier 1 Formal Proofs: Studio Settings Modal, Tabs, Disclosure & Mic Te
             .getAttribute('aria-selected') === 'true'
         ) {
           tab = 'app';
+        } else if (
+          screen
+            .getByTestId('settings-tab-changelog')
+            .getAttribute('aria-selected') === 'true'
+        ) {
+          tab = 'changelog';
         } else if (
           screen
             .getByTestId('settings-tab-debug')
@@ -291,6 +297,7 @@ describe('Tier 1 Formal Proofs: Studio Settings Modal, Tabs, Disclosure & Mic Te
         'switch_recording',
         'switch_drive',
         'switch_app',
+        'switch_changelog',
         'switch_debug',
         'toggle_advanced',
         'start_mic_test',
@@ -330,6 +337,9 @@ describe('Tier 1 Formal Proofs: Studio Settings Modal, Tabs, Disclosure & Mic Te
               break;
             case 'switch_app':
               clickIfInteractive(screen.queryByTestId('settings-tab-app'));
+              break;
+            case 'switch_changelog':
+              clickIfInteractive(screen.queryByTestId('settings-tab-changelog'));
               break;
             case 'switch_debug':
               clickIfInteractive(screen.queryByTestId('settings-tab-debug'));
@@ -382,6 +392,7 @@ describe('Tier 1 Formal Proofs: Studio Settings Modal, Tabs, Disclosure & Mic Te
   it.each([
     { interruptAction: 'switch_drive' as const, label: 'switching to Drive tab' },
     { interruptAction: 'switch_app' as const, label: 'switching to App tab' },
+    { interruptAction: 'switch_changelog' as const, label: 'switching to Changelog tab' },
     { interruptAction: 'close_settings' as const, label: 'closing SettingsSheet' },
   ])(
     'async mid-await cancellation proof: $label while MicLevelTester.start() is pending leaks 0 streams and suppresses stale callbacks',
@@ -426,6 +437,8 @@ describe('Tier 1 Formal Proofs: Studio Settings Modal, Tabs, Disclosure & Mic Te
           fireEvent.click(screen.getByTestId('settings-tab-drive'));
         } else if (interruptAction === 'switch_app') {
           fireEvent.click(screen.getByTestId('settings-tab-app'));
+        } else if (interruptAction === 'switch_changelog') {
+          fireEvent.click(screen.getByTestId('settings-tab-changelog'));
         } else {
           fireEvent.click(screen.getByLabelText('Close settings'));
         }

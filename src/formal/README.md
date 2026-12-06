@@ -34,7 +34,7 @@ src/formal/
 │   ├── syncMergeSpec.ts         # 2P-Set + Total-Order LWW CRDT merge & Drive Access-Role policy (Shared IR)
 │   ├── syncCoordinatorSpec.ts   # Serialized coalescing Drive sync coordinator LTS (Shared IR: 7 invariants, 9 transitions, 5 goals)
 │   ├── studioStateMachineSpec.ts# Recording Studio Labeled Transition System (Shared IR: 12 invariants, 6 goals)
-│   ├── settingsLifecycleSpec.ts # Studio Settings Modal, Tabs, Disclosure & Mic-Test Lifecycle (Shared IR: 9 invariants, 5 goals)
+│   ├── settingsLifecycleSpec.ts # Studio Settings Modal, Tabs, Disclosure & Mic-Test Lifecycle (Shared IR: 9 invariants, 6 goals)
 │   ├── chapterTitleLifecycleSpec.ts # Save Dialog On-Device Chapter Title Non-Clobbering & Epoch Cancellation (Shared IR: 8 invariants, 5 goals)
 │   ├── pcmTimelineSpec.ts       # PCM frame clamping, extraction bounds, splice/fade & undo contract
 │   ├── audioDspAndQualitySpec.ts# Software AGC, soft-clipper bounds & Quality Monitor severity lattice
@@ -53,7 +53,7 @@ src/formal/
     ├── syncMerge.z3.formal.test.ts         # Tier 2 (Z3): compiled from syncMergeSpec IR — ∀ t,r ∈ ℤ CRDT convergence & non-interference
     ├── syncCoordinator.z3.formal.test.ts   # Tier 2 (Z3): compiled from syncCoordinatorSpec IR — Induction (Base + 9 Steps) over completedCount ∈ ℤ≥0
     ├── studioStateMachine.z3.formal.test.ts  # Tier 2 (Z3): compiled from studioStateMachineSpec IR — Induction (Base + 13 Steps) + non-vacuity
-    ├── settingsLifecycle.z3.formal.test.ts   # Tier 2 (Z3): compiled from settingsLifecycleSpec IR — Induction (Base + 12 Steps) + non-vacuity
+    ├── settingsLifecycle.z3.formal.test.ts   # Tier 2 (Z3): compiled from settingsLifecycleSpec IR — Induction (Base + 14 Steps) + non-vacuity
     ├── chapterTitleLifecycle.z3.formal.test.ts # Tier 2 (Z3): compiled from chapterTitleLifecycleSpec IR — Induction + user-edit non-clobbering & stale-epoch non-interference
     ├── pcmTimeline.z3.formal.test.ts       # Tier 2 (Z3): ∀ N,k ∈ ℤ, ℝ clamping, conservation, zero-clip raised cosine
     └── audioDspAndQuality.z3.formal.test.ts# Tier 2 (Z3): ∀ gain,sample ∈ ℝ AGC headroom, soft-clipper ceiling & severity lattice laws

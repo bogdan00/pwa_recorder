@@ -371,6 +371,7 @@ export const JOURNEY_IMPACT_RULES = [
     unitTests: [
       'src/styles/__tests__/themes.test.ts',
       'src/views/__tests__/SettingsSheet.test.tsx',
+      'src/views/settings/__tests__/changelogContent.test.ts',
       'src/storage/__tests__/settings.test.ts',
       'src/pwa/__tests__/installPrompt.test.ts',
       'src/pwa/__tests__/updateController.test.ts',

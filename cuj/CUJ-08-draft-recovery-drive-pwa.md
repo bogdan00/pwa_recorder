@@ -60,3 +60,10 @@ A parent never loses an in-progress recording if the mobile OS suspends/reloads 
      - Tapping **Update Now** (or **Update** in the toast) activates the waiting service worker (`SKIP_WAITING`) and reloads StoryTape into the new version without losing IndexedDB books, drafts, or Google Drive sessions.
      - Returning to the app from the background (`visibilitychange` → `visible`) or regaining connectivity (`online`) silently checks for updates (throttled with a cooldown) without ever forcing a reload mid-recording.
      - When offline or running without an active service worker registration, tapping **Check for Updates** reports a clear non-destructive message instead of hanging.
+
+7. **In-App Human-Readable Changelog (`Settings → Changelog`)**
+   - Open **Studio Settings** and tap the **Changelog** tab (visible alongside **Recording**, **Drive**, **App**, and **Debug** without horizontal scrolling or clipped labels even on `360px` compact phones).
+   - **Expected:**
+     - Displays a curated, plain-language release history of StoryTape ordered newest-first (tagged **Latest** on the most recent entry), backfilled chronologically to the initial release, along with the current installed deploy version (`YYYY_MM_DD_HH_MM`).
+     - Supports instant offline category filtering (**All**, **New**, **Improved**, **Fixed**) with zero network requests.
+     - Switching from the **Recording** tab to **Changelog** while a live microphone test is running cleanly stops the microphone stream (formally verified in `settingsLifecycleSpec.ts`).
