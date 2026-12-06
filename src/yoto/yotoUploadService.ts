@@ -289,7 +289,11 @@ export async function uploadBookToYoto(
     let totalFileSizeBytes = 0;
 
     for (let i = 0; i < ordered.length; i += 1) {
-      let rec = ordered[i];
+      // Re-read the latest persisted recording from IndexedDB before checking cache
+      // so retrying after a partial failure/cancel reuses chapters checkpointed earlier
+      // even if the caller's React prop snapshot hasn't refreshed yet.
+      let rec = (await getRecording(ordered[i].id)) ?? ordered[i];
+      ordered[i] = rec;
       if (signal?.aborted) {
         throw new DOMException('Upload cancelled', 'AbortError');
       }

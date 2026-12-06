@@ -1,17 +1,29 @@
 /**
  * Tier 1 Formal Verification: Serialized Coalescing Drive Sync Coordinator
  * Explicit-State BFS Model Check + Automated Positive/Negative Conformance
- * against production `reduceSyncCoordinator` (ADR-05 Invariant #10, ADR-11).
+ * against BOTH pure `reduceSyncCoordinator` AND the REAL mounted `useDriveSync`
+ * React hook (ADR-05 Invariant #10, ADR-11).
  */
 
-import { describe, expect, it } from 'vitest';
+import React, { useRef } from 'react';
+import { act, render } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { googleAuth, type GoogleAuthState } from '../../drive/googleAuth';
+import * as syncService from '../../drive/syncService';
 import {
   createInitialSyncCoordinatorState,
   reduceSyncCoordinator,
   type SyncCoordinatorState,
   type SyncJob,
 } from '../../drive/syncCoordinator';
-import { modelCheck, verifyConformance } from '../core/modelChecker';
+import { useDriveSync } from '../../hooks/useDriveSync';
+import { getDefaultSettings } from '../../storage/settings';
+import type { AppSettings } from '../../types/models';
+import {
+  modelCheck,
+  selectMaximalWitnessTraces,
+  verifyConformance,
+} from '../core/modelChecker';
 import {
   createSyncCoordinatorLts,
   type SyncCoordinatorFormalAction,
@@ -93,7 +105,28 @@ function executeAction(
   }
 }
 
-describe('Tier 1 Formal Verification: Serialized Coalescing Sync Coordinator (BFS + Conformance)', () => {
+function makeConnectedAuth(): GoogleAuthState {
+  return {
+    status: 'connected',
+    accessToken: 'formal-token',
+    expiresAt: Date.now() + 3600_000,
+    grantedScope: 'https://www.googleapis.com/auth/drive',
+    needsScopeUpgrade: false,
+    userEmail: 'parent@example.com',
+    userName: 'Story Parent',
+    wasConnected: true,
+    hasPersistentRefresh: true,
+    isRefreshing: false,
+    gisLoaded: true,
+    lastError: null,
+  };
+}
+
+describe('Tier 1 Formal Verification: Serialized Coalescing Sync Coordinator (BFS + Pure & Real-Hook Conformance)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('exhaustively model-checks all reachable states, 7 safety invariants, and 5 reachability goals', () => {
     const lts = createSyncCoordinatorLts(2);
     const cert = modelCheck(lts);
@@ -145,5 +178,155 @@ describe('Tier 1 Formal Verification: Serialized Coalescing Sync Coordinator (BF
     });
     expect(afterIdleComplete.state).toEqual(idle);
     expect(afterIdleComplete.startJob).toBeNull();
+  });
+
+  it('proves real mounted useDriveSync React hook conforms to SyncCoordinatorLTS BFS traces (Mutual Exclusion, Active-Target Match, Non-Silent Dominance & Error Reload)', async () => {
+    const connected = makeConnectedAuth();
+    vi.spyOn(googleAuth, 'configure').mockImplementation(() => {});
+    vi.spyOn(googleAuth, 'getState').mockReturnValue(connected);
+    vi.spyOn(googleAuth, 'hasValidToken').mockReturnValue(true);
+    vi.spyOn(googleAuth, 'canRefreshSilently').mockReturnValue(true);
+    vi.spyOn(googleAuth, 'subscribe').mockImplementation((listener) => {
+      listener(connected);
+      return () => {};
+    });
+
+    const lts = createSyncCoordinatorLts(2);
+    const cert = modelCheck(lts);
+    const traces = selectMaximalWitnessTraces(cert, lts.serialize).slice(0, 20);
+
+    for (const trace of traces) {
+      const inFlight: Array<{ target: SyncTargetCodeName; resolve: () => void }> = [];
+      let peakConcurrent = 0;
+      let completedCount = 0;
+
+      vi.spyOn(syncService, 'syncAllWithDrive').mockImplementation(async () => {
+        let resolveFn!: () => void;
+        const p = new Promise<void>((r) => {
+          resolveFn = r;
+        });
+        inFlight.push({ target: 'all', resolve: resolveFn });
+        peakConcurrent = Math.max(peakConcurrent, inFlight.length);
+        await p;
+        completedCount += 1;
+        return {
+          rootFolderId: 'root-1',
+          rootAccessRole: 'owner',
+          pushedProjects: 0,
+          pushedRecordings: 0,
+          pulledProjects: 0,
+          errors: [],
+        };
+      });
+
+      vi.spyOn(syncService, 'syncSingleProjectWithDrive').mockImplementation(
+        async (projectId: string) => {
+          let resolveFn!: () => void;
+          const p = new Promise<void>((r) => {
+            resolveFn = r;
+          });
+          const target: SyncTargetCodeName = projectId === BOOK_B ? 'bookB' : 'bookA';
+          inFlight.push({ target, resolve: resolveFn });
+          peakConcurrent = Math.max(peakConcurrent, inFlight.length);
+          await p;
+          completedCount += 1;
+          return {
+            rootFolderId: 'root-1',
+            pushedRecordings: 0,
+            pulledUpdates: false,
+            pulledChapters: 0,
+          };
+        },
+      );
+
+      let hookApi!: ReturnType<typeof useDriveSync>;
+      const Harness: React.FC<{ inStudio: boolean }> = ({ inStudio }) => {
+        const settingsRef = useRef<AppSettings>(getDefaultSettings());
+        hookApi = useDriveSync({
+          settingsRef,
+          googleClientId: 'test-client',
+          activeRouteView: inStudio ? 'record' : 'library',
+          activeBookId: null,
+          onUpdateSettings: (next) => {
+            settingsRef.current = next;
+          },
+          reloadData: vi.fn().mockResolvedValue(undefined),
+          showToast: vi.fn(),
+          onOpenSettings: vi.fn(),
+          onCloseSettings: vi.fn(),
+          onSetPendingJoinInvite: vi.fn(),
+          onClearJoinHash: vi.fn(),
+        });
+        return null;
+      };
+
+      const rendered = render(React.createElement(Harness, { inStudio: true }));
+      rendered.rerender(React.createElement(Harness, { inStudio: false }));
+      // Drain boot auto-sync cleanly so BFS trace starts from exact idle state
+      while (inFlight.length > 0) {
+        const d = inFlight.shift()!;
+        await act(async () => {
+          d.resolve();
+          await Promise.resolve();
+        });
+      }
+      completedCount = 0;
+      peakConcurrent = 0;
+
+      const history: SyncCoordinatorFormalAction[] = [];
+      for (const step of trace.steps) {
+        history.push(step.action);
+        await act(async () => {
+          switch (step.action) {
+            case 'enter_studio':
+              rendered.rerender(React.createElement(Harness, { inStudio: true }));
+              break;
+            case 'leave_studio':
+              rendered.rerender(React.createElement(Harness, { inStudio: false }));
+              break;
+            case 'req_auto_all':
+              void hookApi.handleSyncAll(undefined, { silent: true, source: 'auto' });
+              break;
+            case 'req_auto_bookA':
+              void hookApi.handleSyncProject(BOOK_A, true, 'auto');
+              break;
+            case 'req_mutation_bookA':
+              void hookApi.handleSyncProject(BOOK_A, true, 'mutation');
+              break;
+            case 'req_mutation_bookB':
+              void hookApi.handleSyncProject(BOOK_B, true, 'mutation');
+              break;
+            case 'req_user_all':
+              void hookApi.handleSyncAll(undefined, { silent: false, source: 'user' });
+              break;
+            case 'req_user_bookA':
+              void hookApi.handleSyncProject(BOOK_A, false, 'user');
+              break;
+            case 'complete_active': {
+              const d = inFlight.shift();
+              d?.resolve();
+              break;
+            }
+          }
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        expect(
+          peakConcurrent,
+          `Mutual exclusion violation after [${history.join(' -> ')}]`,
+        ).toBeLessThanOrEqual(1);
+        expect(
+          inFlight[0]?.target ?? 'none',
+          `Active target mismatch after [${history.join(' -> ')}]`,
+        ).toBe(step.state.activeTarget);
+        expect(
+          completedCount,
+          `Completed count mismatch after [${history.join(' -> ')}]`,
+        ).toBe(step.state.completedCount);
+      }
+
+      rendered.unmount();
+    }
   });
 });

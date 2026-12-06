@@ -1,3 +1,8 @@
+import {
+  DEFAULT_AUTH_FETCH_TIMEOUT_MS,
+  fetchWithTimeout,
+} from '../utils/fetchWithTimeout';
+
 export type YotoAuthStatus = 'disconnected' | 'connected' | 'expired';
 
 export interface YotoAuthState {
@@ -422,19 +427,23 @@ export class YotoAuthManager {
 
     try {
       const clientId = getYotoClientId();
-      const response = await fetch(YOTO_AUTH_TOKEN_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
+      const response = await fetchWithTimeout(
+        YOTO_AUTH_TOKEN_URL,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            client_id: clientId,
+            code_verifier: pending.codeVerifier,
+            code: code!,
+            redirect_uri: pending.redirectUri,
+          }),
         },
-        body: new URLSearchParams({
-          grant_type: 'authorization_code',
-          client_id: clientId,
-          code_verifier: pending.codeVerifier,
-          code: code!,
-          redirect_uri: pending.redirectUri,
-        }),
-      });
+        { timeoutMs: DEFAULT_AUTH_FETCH_TIMEOUT_MS, label: 'Yoto sign-in' },
+      );
 
       const payload = (await response.json().catch(() => ({}))) as YotoTokenResponse;
       if (!response.ok || !payload.access_token) {
@@ -516,17 +525,21 @@ export class YotoAuthManager {
 
     this.refreshPromise = (async () => {
       try {
-        const response = await fetch(YOTO_AUTH_TOKEN_URL, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
+        const response = await fetchWithTimeout(
+          YOTO_AUTH_TOKEN_URL,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: new URLSearchParams({
+              grant_type: 'refresh_token',
+              client_id: getYotoClientId(),
+              refresh_token: activeRefreshToken,
+            }),
           },
-          body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            client_id: getYotoClientId(),
-            refresh_token: activeRefreshToken,
-          }),
-        });
+          { timeoutMs: DEFAULT_AUTH_FETCH_TIMEOUT_MS, label: 'Yoto token refresh' },
+        );
 
         const payload = (await response.json().catch(() => ({}))) as YotoTokenResponse;
 

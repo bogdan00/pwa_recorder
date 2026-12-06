@@ -42,6 +42,7 @@ interface YotoUploadSheetProps {
   ensureRecordingBlob: (recording: Recording) => Promise<Blob | null>;
   onClose: () => void;
   onUploadComplete: (result: UploadBookToYotoResult) => Promise<void>;
+  onPartialProgressSaved?: () => Promise<void> | void;
 }
 
 const YOTO_PLAYLISTS_URL = 'https://my.yotoplay.com/my-cards/playlists';
@@ -91,6 +92,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
   ensureRecordingBlob,
   onClose,
   onUploadComplete,
+  onPartialProgressSaved,
 }) => {
   const [mode, setMode] = useState<'update' | 'create' | 'existing'>('create');
   const [selectedExistingCardId, setSelectedExistingCardId] = useState<string>('');
@@ -105,6 +107,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [needsReconnect, setNeedsReconnect] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const uploadingRef = useRef(false);
 
   const isConnected = yotoAuthState.status === 'connected';
 
@@ -112,6 +115,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
     if (!open || !project) {
       abortRef.current?.abort();
       abortRef.current = null;
+      uploadingRef.current = false;
       setIsUploading(false);
       setProgress(null);
       setResult(null);
@@ -240,7 +244,8 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
   };
 
   const handleStartUpload = async () => {
-    if (isUploading || ordered.length === 0) return;
+    if (uploadingRef.current || isUploading || ordered.length === 0) return;
+    uploadingRef.current = true;
     const controller = new AbortController();
     abortRef.current = controller;
     setIsUploading(true);
@@ -255,6 +260,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
           ? selectedExistingCardId
           : null;
 
+    let completedAll = false;
     try {
       const uploadResult = await uploadBookToYoto({
         project,
@@ -265,6 +271,7 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
         onProgress: setProgress,
         signal: controller.signal,
       });
+      completedAll = true;
       setResult(uploadResult);
       await onUploadComplete(uploadResult);
     } catch (err) {
@@ -287,7 +294,13 @@ export const YotoUploadSheet: React.FC<YotoUploadSheetProps> = ({
       }
     } finally {
       abortRef.current = null;
+      uploadingRef.current = false;
       setIsUploading(false);
+      // Reload IndexedDB state even on partial failure/cancel so chapters already
+      // checkpointed with `yotoTranscodedSha256` show as cached immediately on retry.
+      if (!completedAll) {
+        await onPartialProgressSaved?.();
+      }
     }
   };
 

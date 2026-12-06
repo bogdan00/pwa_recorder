@@ -23,6 +23,10 @@ import type {
   PlaybackProgress,
   Recording,
 } from '../types/models';
+import {
+  isProjectPendingSync,
+  isRecordingPendingSync,
+} from '../drive/syncStatus';
 import { usePlayer } from '../player/PlayerContext';
 import {
   formatHumanDuration,
@@ -102,14 +106,8 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
 
   const hasPendingSync =
     !isReadOnly &&
-    (project.syncStatus !== 'synced' ||
-      recordings.some(
-        (r) =>
-          r.syncStatus === 'pending_upload' ||
-          r.syncStatus === 'local_only' ||
-          r.syncStatus === 'error' ||
-          (!isSyncing && r.syncStatus === 'uploading'),
-      ));
+    (isProjectPendingSync(project.syncStatus, isSyncing) ||
+      recordings.some((r) => isRecordingPendingSync(r.syncStatus, isSyncing)));
 
   const handleMove = async (fromIndex: number, delta: -1 | 1) => {
     const toIndex = fromIndex + delta;

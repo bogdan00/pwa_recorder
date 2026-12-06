@@ -11,6 +11,7 @@ import type { BookProject, Recording } from '../types/models';
 import {
   deletePlaybackProgress,
   getPlaybackProgress,
+  getProject,
   getProjectCover,
   getRecordingBlob,
   listProjectRecordings,
@@ -717,18 +718,40 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
 
   const refreshChaptersForProject = useCallback(async (projId: string) => {
     if (projectRef.current?.id !== projId) return;
+    const prevProj = projectRef.current;
     const currentRecId = chaptersRef.current[currentIndexRef.current]?.id;
-    const updated = await listProjectRecordings(projId);
+    const [latestProj, updated] = await Promise.all([
+      getProject(projId),
+      listProjectRecordings(projId),
+    ]);
+    if (projectRef.current?.id !== projId) return;
+    if (!latestProj) {
+      closePlayer();
+      return;
+    }
+
+    setProject(latestProj);
     setChapters(updated);
+
+    const coverChanged =
+      prevProj.hasCover !== latestProj.hasCover ||
+      prevProj.coverUpdatedAt !== latestProj.coverUpdatedAt ||
+      prevProj.driveCoverFileId !== latestProj.driveCoverFileId;
+    const artUrl = coverChanged
+      ? await loadCoverForProject(latestProj)
+      : coverUrlRef.current;
+    if (projectRef.current?.id !== projId) return;
+
     if (currentRecId) {
       const nextIdx = updated.findIndex((r) => r.id === currentRecId);
       if (nextIdx >= 0) {
         setCurrentIndex(nextIdx);
+        updateMediaSession(latestProj, updated[nextIdx], artUrl);
       } else {
         closePlayer();
       }
     }
-  }, [closePlayer]);
+  }, [closePlayer, loadCoverForProject, updateMediaSession]);
 
   // Attach persistent HTMLAudioElement listeners
   useEffect(() => {

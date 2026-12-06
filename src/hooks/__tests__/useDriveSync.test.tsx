@@ -318,4 +318,84 @@ describe('useDriveSync coordinator, live updates & Studio non-interference', () 
       expect.any(Function),
     );
   });
+
+  it('serializes handleRescanBookDrive against an in-flight handleSyncProject so Drive operations never overlap concurrently', async () => {
+    const reloadData = vi.fn().mockResolvedValue(undefined);
+    const onChaptersChanged = vi.fn().mockResolvedValue(undefined);
+    const onProjectRedirected = vi.fn();
+    const showToast = vi.fn();
+
+    let activeDriveOps = 0;
+    let peakDriveOps = 0;
+    let releaseSync!: () => void;
+    const events: string[] = [];
+
+    vi.spyOn(syncService, 'syncSingleProjectWithDrive').mockImplementation(async () => {
+      activeDriveOps += 1;
+      peakDriveOps = Math.max(peakDriveOps, activeDriveOps);
+      events.push('sync_start');
+      await new Promise<void>((r) => {
+        releaseSync = r;
+      });
+      events.push('sync_end');
+      activeDriveOps -= 1;
+      return {
+        rootFolderId: 'root-1',
+        pushedRecordings: 0,
+        pulledUpdates: false,
+        pulledChapters: 0,
+      };
+    });
+
+    vi.spyOn(syncService, 'rescanBookDriveFolder').mockImplementation(async () => {
+      activeDriveOps += 1;
+      peakDriveOps = Math.max(peakDriveOps, activeDriveOps);
+      events.push('rescan_start');
+      await Promise.resolve();
+      events.push('rescan_end');
+      activeDriveOps -= 1;
+      return {
+        rootFolderId: 'root-1',
+        folderFound: true,
+        addedChapters: 1,
+        removedOrphans: 0,
+        updatedCover: false,
+      };
+    });
+
+    let api!: HookApi;
+    render(
+      React.createElement(Harness, {
+        activeRouteView: 'record',
+        activeBookId: 'book-erus',
+        reloadData,
+        onChaptersChanged,
+        onProjectRedirected,
+        showToast,
+        onReady: (a) => {
+          api = a;
+        },
+      }),
+    );
+
+    let syncPromise!: Promise<void>;
+    let rescanPromise!: Promise<void>;
+    await act(async () => {
+      syncPromise = api.handleSyncProject('book-erus', false, 'user');
+      await Promise.resolve();
+      rescanPromise = api.handleRescanBookDrive('book-erus');
+      await Promise.resolve();
+    });
+
+    // Rescan must wait until active sync completes (zero overlap!)
+    expect(events).toEqual(['sync_start']);
+
+    await act(async () => {
+      releaseSync();
+      await Promise.all([syncPromise, rescanPromise]);
+    });
+
+    expect(peakDriveOps).toBe(1);
+    expect(events).toEqual(['sync_start', 'sync_end', 'rescan_start', 'rescan_end']);
+  });
 });

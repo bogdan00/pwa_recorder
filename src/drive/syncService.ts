@@ -40,6 +40,7 @@ import {
   sanitizeFileName,
 } from '../utils/format';
 import { recordSyncDebugEvent } from './debugLog';
+import { isUploadableSyncStatus } from './syncStatus';
 import {
   DriveApiError,
   DriveClient,
@@ -427,10 +428,7 @@ export function recordingNeedsDriveSync(
   );
   return Boolean(
     rec.pendingDriveCopyFromFileId ||
-      rec.syncStatus === 'local_only' ||
-      rec.syncStatus === 'pending_upload' ||
-      rec.syncStatus === 'uploading' ||
-      rec.syncStatus === 'error' ||
+      isUploadableSyncStatus(rec.syncStatus) ||
       !rec.driveFileId ||
       rec.driveFileName !== desiredName,
   );
@@ -1117,13 +1115,7 @@ export async function pushProjectToDrive(
           pushedRecordings += 1;
           await options?.onDataChanged?.(updatedProject.id);
         }
-      } else if (
-        rec.syncStatus === 'local_only' ||
-        rec.syncStatus === 'pending_upload' ||
-        rec.syncStatus === 'uploading' ||
-        rec.syncStatus === 'error' ||
-        !rec.driveFileId
-      ) {
+      } else if (isUploadableSyncStatus(rec.syncStatus) || !rec.driveFileId) {
         const blob = await getRecordingBlob(rec.id);
         if (blob) {
           // Unified ingestion invariant: if an untracked byte-identical file already

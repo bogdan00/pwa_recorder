@@ -312,5 +312,61 @@ describe('Repository E2E, CUJ & ADR systemic invariants', () => {
     expect(src).toContain('Required<BookProject>');
     expect(src).toContain('Required<Recording>');
   });
+
+  it('enforces single timeout-bounded HTTP boundary: zero raw un-timeouted fetch() calls in src/drive/ and src/yoto/', () => {
+    for (const relDir of ['src/drive', 'src/yoto']) {
+      const absDir = path.join(REPO_ROOT, relDir);
+      const files = fs
+        .readdirSync(absDir)
+        .filter((f) => /\.(ts|tsx)$/.test(f));
+      for (const file of files) {
+        const src = fs.readFileSync(path.join(absDir, file), 'utf8');
+        expect(
+          src,
+          `${relDir}/${file} must route all HTTP calls through src/utils/fetchWithTimeout.ts instead of calling raw fetch()`,
+        ).not.toMatch(/\bfetch\s*\(/);
+      }
+    }
+
+    const helperSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/utils/fetchWithTimeout.ts'),
+      'utf8',
+    );
+    expect(helperSrc).toContain('AbortController');
+  });
+
+  it('enforces exhaustive SyncStatus UI classification via src/drive/syncStatus.ts (zero ad-hoc inline pending chains in views)', () => {
+    const syncStatusSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/drive/syncStatus.ts'),
+      'utf8',
+    );
+    expect(syncStatusSrc).toContain('assertNeverSyncStatus');
+
+    for (const relFile of [
+      'src/views/LibraryView.tsx',
+      'src/views/ProjectDetailView.tsx',
+      'src/components/RecordingCard.tsx',
+    ]) {
+      const src = fs.readFileSync(path.join(REPO_ROOT, relFile), 'utf8');
+      expect(
+        src,
+        `${relFile} must classify pending/retryable SyncStatus via ../drive/syncStatus`,
+      ).toMatch(/from\s+['"]\.\.\/drive\/syncStatus['"]/);
+      expect(
+        src,
+        `${relFile} must not hardcode inline pending_upload || local_only chains`,
+      ).not.toMatch(/syncStatus\s*===\s*['"]pending_upload['"]\s*\|\|/);
+    }
+  });
+
+  it('enforces real mounted useDriveSync React hook conformance in syncCoordinator.modelCheck.test.ts', () => {
+    const testSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/formal/__tests__/syncCoordinator.modelCheck.test.ts'),
+      'utf8',
+    );
+    expect(testSrc).toContain('useDriveSync');
+    expect(testSrc).toContain('selectMaximalWitnessTraces');
+    expect(testSrc).toContain('verifyConformance');
+  });
 });
 

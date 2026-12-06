@@ -2,6 +2,12 @@ import type {
   DriveAccessProposal,
   DriveCollaboratorPermission,
 } from '../types/models';
+import {
+  DEFAULT_BINARY_DOWNLOAD_TIMEOUT_MS,
+  DEFAULT_METADATA_FETCH_TIMEOUT_MS as DEFAULT_METADATA_TIMEOUT_MS,
+  computeScaledUploadTimeoutMs as computeBinaryUploadTimeoutMs,
+  fetchWithTimeout as sharedFetchWithTimeout,
+} from '../utils/fetchWithTimeout';
 import { recordSyncDebugEvent } from './debugLog';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
@@ -61,42 +67,15 @@ async function parseErrorResponse(res: Response): Promise<DriveApiError> {
   return new DriveApiError(res.status, msg);
 }
 
-const DEFAULT_METADATA_TIMEOUT_MS = 30_000;
-const DEFAULT_BINARY_DOWNLOAD_TIMEOUT_MS = 180_000;
-const MIN_BINARY_UPLOAD_TIMEOUT_MS = 120_000;
-
-function computeBinaryUploadTimeoutMs(byteSize: number): number {
-  // Generous 16 KB/s worst-case cellular floor with a 2-minute minimum so large
-  // recordings never prematurely abort on slow mobile uplinks, while completely
-  // black-holed sockets still fail cleanly instead of wedging sync forever.
-  const scaled = Math.ceil(Math.max(0, byteSize) / 16_384) * 1000;
-  return Math.max(MIN_BINARY_UPLOAD_TIMEOUT_MS, scaled);
-}
-
-async function fetchWithTimeout(
+function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
 ): Promise<Response> {
-  if (typeof AbortController === 'undefined' || timeoutMs <= 0) {
-    return fetch(url, init);
-  }
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (err) {
-    if (timedOut) {
-      throw new Error('Google Drive request timed out. Please try again.');
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+  return sharedFetchWithTimeout(url, init, {
+    timeoutMs,
+    label: 'Google Drive request',
+  });
 }
 
 export class DriveClient {

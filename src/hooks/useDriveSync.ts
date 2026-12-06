@@ -98,9 +98,52 @@ export function useDriveSync({
     createInitialSyncCoordinatorState(activeRouteView === 'record'),
   );
   const activeLoopPromiseRef = useRef<Promise<void> | null>(null);
+  const manualDriveOpPromiseRef = useRef<Promise<void> | null>(null);
+  const activeDriveOpsRef = useRef(0);
   const lastFullSyncAtRef = useRef(0);
   const lastBookSyncAtRef = useRef<Map<string, number>>(new Map());
   const bootAutoSyncTriggeredRef = useRef(false);
+
+  const beginDriveOp = useCallback(() => {
+    activeDriveOpsRef.current += 1;
+    setIsSyncing(true);
+  }, []);
+
+  const endDriveOp = useCallback(() => {
+    activeDriveOpsRef.current = Math.max(0, activeDriveOpsRef.current - 1);
+    if (activeDriveOpsRef.current === 0) {
+      setIsSyncing(false);
+    }
+  }, []);
+
+  const runSerializedManualDriveOp = useCallback(
+    async (fn: () => Promise<void>): Promise<void> => {
+      // Wait for any active coordinator sync loop or prior manual Drive op to settle
+      // so Drive folder writes never overlap concurrently.
+      while (activeLoopPromiseRef.current || manualDriveOpPromiseRef.current) {
+        const blocker = manualDriveOpPromiseRef.current ?? activeLoopPromiseRef.current;
+        if (!blocker) break;
+        await blocker.catch(() => {});
+      }
+
+      let release!: () => void;
+      const opGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      manualDriveOpPromiseRef.current = opGate;
+      beginDriveOp();
+      try {
+        await fn();
+      } finally {
+        if (manualDriveOpPromiseRef.current === opGate) {
+          manualDriveOpPromiseRef.current = null;
+        }
+        endDriveOp();
+        release();
+      }
+    },
+    [beginDriveOp, endDriveOp],
+  );
 
   const activeRouteViewRef = useRef<SyncRouteView>(activeRouteView);
   activeRouteViewRef.current = activeRouteView;
@@ -135,6 +178,9 @@ export function useDriveSync({
 
   const executeSyncJob = useCallback(
     async (job: SyncJob) => {
+      if (manualDriveOpPromiseRef.current) {
+        await manualDriveOpPromiseRef.current.catch(() => {});
+      }
       if (!canAutoSyncDrive()) return;
       const activeSettings = job.overrideSettings ?? settingsRef.current;
 
@@ -276,7 +322,7 @@ export function useDriveSync({
 
   const runSyncLoop = useCallback(
     async (initialJob: SyncJob): Promise<void> => {
-      setIsSyncing(true);
+      beginDriveOp();
       try {
         let currentJob: SyncJob | null = initialJob;
         while (currentJob) {
@@ -289,10 +335,10 @@ export function useDriveSync({
         }
       } finally {
         activeLoopPromiseRef.current = null;
-        setIsSyncing(false);
+        endDriveOp();
       }
     },
-    [executeSyncJob],
+    [beginDriveOp, endDriveOp, executeSyncJob],
   );
 
   const enqueueSyncJob = useCallback(
@@ -352,43 +398,43 @@ export function useDriveSync({
         return;
       }
 
-      const all = await listProjects();
-      const eligible = all.filter(isUnsharedPersonalBook);
-      if (eligible.length === 0) {
-        showToast('All your books are already in the shared library');
-        return;
-      }
-
-      setIsSyncing(true);
-      setSyncStatusMessage(
-        `Sharing ${eligible.length} personal ${eligible.length === 1 ? 'book' : 'books'}…`,
-      );
-      try {
-        const res = await shareLocalBooksIntoSharedLibrary(
-          eligible.map((p) => p.id),
-          activeSettings,
-          { onProgress: (u) => setSyncStatusMessage(u.message) },
-        );
-        if (res.errors.length > 0) {
-          showToast(
-            `Shared ${res.sharedProjects} book(s) with ${res.errors.length} error(s)`,
-          );
-        } else if (res.sharedProjects > 0) {
-          showToast(
-            `Shared ${res.sharedProjects} ${res.sharedProjects === 1 ? 'book' : 'books'} into "${activeSettings.driveSharedFolderName || 'Shared Library'}"`,
-          );
+      await runSerializedManualDriveOp(async () => {
+        const all = await listProjects();
+        const eligible = all.filter(isUnsharedPersonalBook);
+        if (eligible.length === 0) {
+          showToast('All your books are already in the shared library');
+          return;
         }
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Could not share personal books';
-        setSyncStatusMessage(msg);
-        showToast(msg);
-      } finally {
-        await notifyDataChanged();
-        setIsSyncing(false);
-      }
+
+        setSyncStatusMessage(
+          `Sharing ${eligible.length} personal ${eligible.length === 1 ? 'book' : 'books'}…`,
+        );
+        try {
+          const res = await shareLocalBooksIntoSharedLibrary(
+            eligible.map((p) => p.id),
+            activeSettings,
+            { onProgress: (u) => setSyncStatusMessage(u.message) },
+          );
+          if (res.errors.length > 0) {
+            showToast(
+              `Shared ${res.sharedProjects} book(s) with ${res.errors.length} error(s)`,
+            );
+          } else if (res.sharedProjects > 0) {
+            showToast(
+              `Shared ${res.sharedProjects} ${res.sharedProjects === 1 ? 'book' : 'books'} into "${activeSettings.driveSharedFolderName || 'Shared Library'}"`,
+            );
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Could not share personal books';
+          setSyncStatusMessage(msg);
+          showToast(msg);
+        } finally {
+          await notifyDataChanged();
+        }
+      });
     },
-    [notifyDataChanged, onOpenSettings, settingsRef, showToast],
+    [notifyDataChanged, onOpenSettings, runSerializedManualDriveOp, settingsRef, showToast],
   );
 
   const handleSyncProject = useCallback(
@@ -628,78 +674,78 @@ export function useDriveSync({
   const handleRescanBookDrive = useCallback(
     async (projectId: string, onAfterRescan?: () => Promise<void> | void) => {
       if (!canAutoSyncDrive()) return;
-      const activeSettings = settingsRef.current;
-      setIsSyncing(true);
-      setSyncStatusMessage('Scanning book folder in Google Drive…');
-      try {
-        const res = await rescanBookDriveFolder(
-          projectId,
-          activeSettings,
-          (u) => setSyncStatusMessage(u.message),
-        );
-        if (
-          res.rootFolderId &&
-          res.rootFolderId !== activeSettings.driveRootFolderId
-        ) {
-          onUpdateSettings({
-            ...activeSettings,
-            driveRootFolderId: res.rootFolderId,
-          });
-        }
-        await notifyDataChanged(projectId);
-        await onAfterRescan?.();
+      await runSerializedManualDriveOp(async () => {
+        const activeSettings = settingsRef.current;
+        setSyncStatusMessage('Scanning book folder in Google Drive…');
+        try {
+          const res = await rescanBookDriveFolder(
+            projectId,
+            activeSettings,
+            (u) => setSyncStatusMessage(u.message),
+          );
+          if (
+            res.rootFolderId &&
+            res.rootFolderId !== activeSettings.driveRootFolderId
+          ) {
+            onUpdateSettings({
+              ...activeSettings,
+              driveRootFolderId: res.rootFolderId,
+            });
+          }
+          await notifyDataChanged(projectId);
+          await onAfterRescan?.();
 
-        if (res.skippedReadOnly) {
-          showToast('This shared book is read-only');
-        } else if (!res.folderFound) {
-          showToast('No Drive folder found for this book yet — tap Sync first');
-        } else {
-          const parts: string[] = [];
-          if (res.addedChapters > 0) {
-            parts.push(
-              `added ${res.addedChapters} ${res.addedChapters === 1 ? 'chapter' : 'chapters'}`,
-            );
-          }
-          if ((res.updatedMetadata ?? 0) > 0) {
-            const n = res.updatedMetadata!;
-            parts.push(
-              `updated ${n} chapter ${n === 1 ? 'title' : 'titles'}`,
-            );
-          }
-          if ((res.removedDuplicates ?? 0) > 0) {
-            const n = res.removedDuplicates!;
-            parts.push(
-              `removed ${n} ${n === 1 ? 'duplicate' : 'duplicates'}`,
-            );
-          }
-          if (res.removedOrphans > 0) {
-            parts.push(
-              `removed ${res.removedOrphans} deleted ${res.removedOrphans === 1 ? 'entry' : 'entries'}`,
-            );
-          }
-          if (res.updatedCover) {
-            parts.push('updated cover');
-          }
-          if (parts.length > 0) {
-            const summary = parts.join(', ');
-            showToast(
-              `Drive rescan: ${summary.charAt(0).toUpperCase()}${summary.slice(1)}`,
-            );
+          if (res.skippedReadOnly) {
+            showToast('This shared book is read-only');
+          } else if (!res.folderFound) {
+            showToast('No Drive folder found for this book yet — tap Sync first');
           } else {
-            showToast('Drive folder rescanned — no new audio files found');
+            const parts: string[] = [];
+            if (res.addedChapters > 0) {
+              parts.push(
+                `added ${res.addedChapters} ${res.addedChapters === 1 ? 'chapter' : 'chapters'}`,
+              );
+            }
+            if ((res.updatedMetadata ?? 0) > 0) {
+              const n = res.updatedMetadata!;
+              parts.push(
+                `updated ${n} chapter ${n === 1 ? 'title' : 'titles'}`,
+              );
+            }
+            if ((res.removedDuplicates ?? 0) > 0) {
+              const n = res.removedDuplicates!;
+              parts.push(
+                `removed ${n} ${n === 1 ? 'duplicate' : 'duplicates'}`,
+              );
+            }
+            if (res.removedOrphans > 0) {
+              parts.push(
+                `removed ${res.removedOrphans} deleted ${res.removedOrphans === 1 ? 'entry' : 'entries'}`,
+              );
+            }
+            if (res.updatedCover) {
+              parts.push('updated cover');
+            }
+            if (parts.length > 0) {
+              const summary = parts.join(', ');
+              showToast(
+                `Drive rescan: ${summary.charAt(0).toUpperCase()}${summary.slice(1)}`,
+              );
+            } else {
+              showToast('Drive folder rescanned — no new audio files found');
+            }
           }
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Drive folder rescan failed';
+          setSyncStatusMessage(msg);
+          showToast(msg);
+        } finally {
+          await notifyDataChanged(projectId);
         }
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Drive folder rescan failed';
-        setSyncStatusMessage(msg);
-        showToast(msg);
-      } finally {
-        await notifyDataChanged(projectId);
-        setIsSyncing(false);
-      }
+      });
     },
-    [notifyDataChanged, onUpdateSettings, settingsRef, showToast],
+    [notifyDataChanged, onUpdateSettings, runSerializedManualDriveOp, settingsRef, showToast],
   );
 
   const handleRescanOrReconnectBookDrive = useCallback(
@@ -744,6 +790,7 @@ export function useDriveSync({
       }
 
       setIsJoiningShare(true);
+      let didAttemptLocalMutation = false;
       try {
         const info = await inspectSharedDriveFolder(options.folderId);
         const resolvedScope = info.scope || options.scope;
@@ -771,6 +818,7 @@ export function useDriveSync({
           options.mode === 'import' &&
           canImportToActiveLibrary
         ) {
+          didAttemptLocalMutation = true;
           const imported = await importSharedBookIntoLibrary(
             info.folderId,
             activeSettings,
@@ -787,6 +835,7 @@ export function useDriveSync({
           onSetPendingJoinInvite(null);
           onClearJoinHash();
           await notifyDataChanged(imported.projectId);
+          didAttemptLocalMutation = false;
           recordSyncDebugEvent('share', 'join_import_success', {
             projectId: imported.projectId,
             title: imported.title,
@@ -837,13 +886,17 @@ export function useDriveSync({
           const allLocal = await listProjects();
           const unsharedPersonal = allLocal.filter(isUnsharedPersonalBook);
           if (options.shareExistingBooks === true && unsharedPersonal.length > 0) {
-            const shareRes = await shareLocalBooksIntoSharedLibrary(
-              unsharedPersonal.map((p) => p.id),
-              nextSettings,
-              { onProgress: (u) => setSyncStatusMessage(u.message) },
-            );
-            sharedExistingCount = shareRes.sharedProjects;
-            await notifyDataChanged();
+            didAttemptLocalMutation = true;
+            await runSerializedManualDriveOp(async () => {
+              const shareRes = await shareLocalBooksIntoSharedLibrary(
+                unsharedPersonal.map((p) => p.id),
+                nextSettings,
+                { onProgress: (u) => setSyncStatusMessage(u.message) },
+              );
+              sharedExistingCount = shareRes.sharedProjects;
+              await notifyDataChanged();
+              didAttemptLocalMutation = false;
+            });
           } else if (
             options.shareExistingBooks === undefined &&
             unsharedPersonal.length > 0 &&
@@ -895,6 +948,9 @@ export function useDriveSync({
         showToast(msg);
         return { ok: false, error: msg };
       } finally {
+        if (didAttemptLocalMutation) {
+          await notifyDataChanged();
+        }
         setIsJoiningShare(false);
       }
     },
@@ -906,6 +962,7 @@ export function useDriveSync({
       onPromptShareExistingBooks,
       onSetPendingJoinInvite,
       onUpdateSettings,
+      runSerializedManualDriveOp,
       settingsRef,
       showToast,
     ],

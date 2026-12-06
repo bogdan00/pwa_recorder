@@ -27,6 +27,10 @@ import type {
   ShareAccessRole,
 } from '../types/models';
 import type { GoogleAuthState } from '../drive/googleAuth';
+import {
+  isProjectPendingSync,
+  isRecordingPendingSync,
+} from '../drive/syncStatus';
 import { canMergeBook } from '../storage/bookMerge';
 import { formatDurationMs, formatHumanDuration } from '../utils/format';
 import { BookCover } from '../components/BookCover';
@@ -214,12 +218,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     let count = 0;
     recordingsByProject.forEach((recs) => {
       for (const r of recs) {
-        if (
-          r.syncStatus === 'pending_upload' ||
-          r.syncStatus === 'local_only' ||
-          r.syncStatus === 'error' ||
-          (!isSyncing && r.syncStatus === 'uploading')
-        ) {
+        if (isRecordingPendingSync(r.syncStatus, isSyncing)) {
           count += 1;
         }
       }
@@ -730,13 +729,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 );
               }
 
-              const hasPending = recs.some(
-                (r) =>
-                  r.syncStatus === 'pending_upload' ||
-                  r.syncStatus === 'local_only' ||
-                  r.syncStatus === 'error' ||
-                  (!isSyncing && r.syncStatus === 'uploading'),
-              );
+              const hasPending =
+                project.accessRole !== 'reader' &&
+                !project.importedFrom &&
+                (isProjectPendingSync(project.syncStatus, isSyncing) ||
+                  recs.some((r) =>
+                    isRecordingPendingSync(r.syncStatus, isSyncing),
+                  ));
 
               const isSelectable = canMergeBook(project);
               const isSelected = selectionMode && selectedIds.includes(project.id);

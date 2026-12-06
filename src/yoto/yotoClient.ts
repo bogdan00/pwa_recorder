@@ -1,3 +1,8 @@
+import {
+  DEFAULT_METADATA_FETCH_TIMEOUT_MS,
+  computeScaledUploadTimeoutMs,
+  fetchWithTimeout,
+} from '../utils/fetchWithTimeout';
 import { yotoAuth } from './yotoAuth';
 
 export const YOTO_API_BASE = 'https://api.yotoplay.com';
@@ -193,13 +198,17 @@ async function authorizedFetch(
   }
 
   const makeRequest = (bearer: string) =>
-    fetch(url, {
-      ...init,
-      headers: {
-        ...(init.headers as Record<string, string> | undefined),
-        Authorization: `Bearer ${bearer}`,
+    fetchWithTimeout(
+      url,
+      {
+        ...init,
+        headers: {
+          ...(init.headers as Record<string, string> | undefined),
+          Authorization: `Bearer ${bearer}`,
+        },
       },
-    });
+      { timeoutMs: DEFAULT_METADATA_FETCH_TIMEOUT_MS, label: 'Yoto API request' },
+    );
 
   let response = await makeRequest(token);
 
@@ -255,14 +264,21 @@ export async function uploadAudioBinary(
   signal?: AbortSignal,
 ): Promise<void> {
   throwIfAborted(signal);
-  const response = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': contentType,
+  const response = await fetchWithTimeout(
+    uploadUrl,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': contentType,
+      },
+      body: blob,
+      signal,
     },
-    body: blob,
-    signal,
-  });
+    {
+      timeoutMs: computeScaledUploadTimeoutMs(blob.size),
+      label: 'Yoto audio upload',
+    },
+  );
 
   if (!response.ok) {
     const { message, code } = await parseErrorMessage(response);

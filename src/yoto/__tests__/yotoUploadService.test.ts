@@ -458,5 +458,82 @@ describe('yotoUploadService', () => {
     expect(savedRec.name).toBe('Hydrated: Chapter / 1');
     expect(savedRec.yotoTranscodedSha256).toBe('sha-hydrated-1');
   });
+
+  it('reuses already-checkpointed chapters on retry after partial failure even when called with stale React prop recordings', async () => {
+    const book = makeBook({ id: 'book-yoto-retry', hasCover: false });
+    const ch1 = makeRec({ id: 'rec-retry-1', projectId: book.id, name: 'Chapter 1', orderIndex: 0 });
+    const ch2 = makeRec({ id: 'rec-retry-2', projectId: book.id, name: 'Chapter 2', orderIndex: 1 });
+    await putProject(book);
+    await putRecording(ch1, new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/mp4' }));
+    await putRecording(ch2, new Blob([new Uint8Array([4, 5, 6])], { type: 'audio/mp4' }));
+
+    let putCalls = 0;
+    let shouldFailCh2 = true;
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/media/transcode/audio/uploadUrl') && method === 'GET') {
+        const parsed = new URL(url);
+        const filename = parsed.searchParams.get('filename') || '';
+        const id = filename.includes('Chapter 2') ? 'u-ch2' : 'u-ch1';
+        return new Response(
+          JSON.stringify({
+            upload: { uploadUrl: `https://uploads.yotoplay.test/${id}`, uploadId: id },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://uploads.yotoplay.test/') && method === 'PUT') {
+        putCalls += 1;
+        if (url.endsWith('/u-ch2') && shouldFailCh2) {
+          shouldFailCh2 = false;
+          throw new TypeError('Failed to fetch');
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (url.includes('/media/upload/') && method === 'GET') {
+        const id = url.includes('u-ch2') ? 'sha-retry-2' : 'sha-retry-1';
+        return new Response(
+          JSON.stringify({
+            transcode: {
+              transcodedSha256: id,
+              transcodedInfo: { duration: 12, fileSize: 1024, channels: 'mono', format: 'aac' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/content') && method === 'POST') {
+        return new Response(
+          JSON.stringify({ card: { cardId: 'CARD-RETRY', title: book.title } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    // Attempt 1: Chapter 1 succeeds & checkpoints to IndexedDB, Chapter 2 fails mid-upload
+    await expect(
+      uploadBookToYoto({ project: book, recordings: [ch1, ch2] }),
+    ).rejects.toThrow(/Failed to fetch/);
+    expect(putCalls).toBe(2); // ch1 PUT ok + ch2 PUT threw
+
+    // Attempt 2: Caller retries passing the EXACT SAME stale [ch1, ch2] objects (without yotoTranscodedSha256)
+    // uploadBookToYoto MUST re-read IndexedDB and reuse Chapter 1 with ZERO redundant upload!
+    const retryRes = await uploadBookToYoto({
+      project: book,
+      recordings: [ch1, ch2],
+    });
+    expect(retryRes).toEqual({
+      cardId: 'CARD-RETRY',
+      updatedExisting: false,
+      uploadedChapters: 1,
+      reusedChapters: 1,
+      totalChapters: 2,
+    });
+    expect(putCalls).toBe(3); // ONLY ch2 retried — ch1 was NOT re-uploaded!
+  });
 });
 

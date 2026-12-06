@@ -1,3 +1,8 @@
+import {
+  DEFAULT_AUTH_FETCH_TIMEOUT_MS,
+  fetchWithTimeout,
+} from '../utils/fetchWithTimeout';
+
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 export const GOOGLE_AUTH_STORAGE_KEY = 'storytape.googleAuth.v1';
 const TOKEN_EXPIRY_BUFFER_MS = 15_000;
@@ -396,11 +401,15 @@ export class GoogleAuthManager {
 
     const run = (async (): Promise<string | null> => {
       try {
-        const res = await fetch(brokerEndpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ encryptedRefreshToken: envelope }),
-        });
+        const res = await fetchWithTimeout(
+          brokerEndpoint,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ encryptedRefreshToken: envelope }),
+          },
+          { timeoutMs: DEFAULT_AUTH_FETCH_TIMEOUT_MS, label: 'Google Drive sign-in refresh' },
+        );
 
         const data = (await res.json().catch(() => ({}))) as BrokerTokenResponse;
 
@@ -602,14 +611,18 @@ export class GoogleAuthManager {
     this.refreshInFlight = null;
 
     if (this.brokerUrl && (envelope || token)) {
-      void fetch(`${this.brokerUrl}/auth/revoke`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(envelope ? { encryptedRefreshToken: envelope } : {}),
-          ...(token ? { accessToken: token } : {}),
-        }),
-      }).catch(() => {
+      void fetchWithTimeout(
+        `${this.brokerUrl}/auth/revoke`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(envelope ? { encryptedRefreshToken: envelope } : {}),
+            ...(token ? { accessToken: token } : {}),
+          }),
+        },
+        { timeoutMs: DEFAULT_AUTH_FETCH_TIMEOUT_MS, label: 'Google Drive sign-out' },
+      ).catch(() => {
         // Ignore network errors on sign-out revocation
       });
     } else if (token && window.google?.accounts?.oauth2?.revoke) {
@@ -640,11 +653,15 @@ export class GoogleAuthManager {
 
   private async exchangeAuthorizationCode(code: string): Promise<void> {
     try {
-      const res = await fetch(`${this.brokerUrl}/auth/exchange`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      });
+      const res = await fetchWithTimeout(
+        `${this.brokerUrl}/auth/exchange`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        },
+        { timeoutMs: DEFAULT_AUTH_FETCH_TIMEOUT_MS, label: 'Google Drive sign-in' },
+      );
       const data = (await res.json().catch(() => ({}))) as BrokerTokenResponse;
       if (!res.ok || !data.accessToken) {
         const msg =

@@ -238,6 +238,8 @@ export const JOURNEY_IMPACT_RULES = [
       'src/drive/__tests__/googleAuth.test.ts',
       'src/drive/__tests__/shareUtils.test.ts',
       'src/drive/__tests__/syncService.test.ts',
+      'src/drive/__tests__/syncStatus.test.ts',
+      'src/utils/__tests__/fetchWithTimeout.test.ts',
       'src/hooks/__tests__/useDriveSync.test.tsx',
       'src/components/__tests__/ShareSheet.test.tsx',
       'src/components/__tests__/JoinShareModal.test.tsx',
@@ -270,6 +272,7 @@ export const JOURNEY_IMPACT_RULES = [
     unitTests: [
       'src/yoto/__tests__/yotoAuth.test.ts',
       'src/yoto/__tests__/yotoUploadService.test.ts',
+      'src/utils/__tests__/fetchWithTimeout.test.ts',
       'src/__tests__/modelFieldPreservation.test.ts',
     ],
     formalZ3Tests: [],

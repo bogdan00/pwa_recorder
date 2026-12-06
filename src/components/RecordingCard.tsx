@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Recording } from '../types/models';
+import { canRetryRecordingSync } from '../drive/syncStatus';
 import { formatBytes, formatDurationMs, formatSampleRate } from '../utils/format';
 import './RecordingCard.css';
 
@@ -389,8 +390,7 @@ export const RecordingCard: React.FC<RecordingCardProps> = ({
                   )}
                   {!isReadOnly &&
                     canSyncDrive &&
-                    recording.syncStatus !== 'synced' &&
-                    recording.syncStatus !== 'cloud_only' && (
+                    canRetryRecordingSync(recording.syncStatus, isSyncing) && (
                       <button
                         type="button"
                         className="rec-menu__item"

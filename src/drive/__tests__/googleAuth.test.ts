@@ -527,4 +527,58 @@ describe('GoogleAuthManager persistent PWA session & fast reconnect', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('aborts a hung broker /auth/refresh request via timeout and clears isRefreshing so sync never wedges indefinitely', async () => {
+    const brokerUrl = 'https://broker.timeout.test';
+    window.localStorage.setItem(
+      GOOGLE_AUTH_STORAGE_KEY,
+      JSON.stringify({
+        accessToken: null,
+        expiresAt: null,
+        encryptedRefreshToken: 'v1.enc.hung',
+        grantedScope: DRIVE_SCOPE,
+        userEmail: 'dad@example.com',
+        userName: 'Dad',
+        wasConnected: true,
+      }),
+    );
+
+    let hang = true;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      if (hang) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            accessToken: 'tok-after-timeout-recovery',
+            expiresIn: 3600,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    });
+
+    const mgr = createManager();
+    mgr.configure('test-client-id', brokerUrl);
+    expect(mgr.getState().isRefreshing).toBe(true);
+
+    const refreshPromise = mgr.refreshAccessTokenSilently();
+    await vi.advanceTimersByTimeAsync(21_000);
+    const token = await refreshPromise;
+
+    expect(token).toBeNull();
+    expect(mgr.getState().isRefreshing).toBe(false);
+    expect(mgr.canRefreshSilently()).toBe(true); // Preserves refresh token for next retry
+
+    // Because refreshInFlight cleared cleanly on timeout, the next refresh recovers immediately!
+    hang = false;
+    const recovered = await mgr.refreshAccessTokenSilently({ force: true });
+    expect(recovered).toBe('tok-after-timeout-recovery');
+    expect(mgr.getState().status).toBe('connected');
+  });
 });

@@ -510,6 +510,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     await putProject(savedProject);
 
     await reloadData();
+    await player.refreshChaptersForProject(savedProject.id);
     notifySavedWithOptionalReconnect(
       isEdit ? 'Book updated' : `"${savedProject.title}" created`,
       savedProject.id,
@@ -1504,6 +1505,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
             'success',
           );
         }}
+        onPartialProgressSaved={() => reloadData()}
       />
 
       {/* Multi-User Family Sharing & Invite Sheet */}
