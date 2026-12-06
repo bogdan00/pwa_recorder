@@ -61,6 +61,44 @@ async function parseErrorResponse(res: Response): Promise<DriveApiError> {
   return new DriveApiError(res.status, msg);
 }
 
+const DEFAULT_METADATA_TIMEOUT_MS = 30_000;
+const DEFAULT_BINARY_DOWNLOAD_TIMEOUT_MS = 180_000;
+const MIN_BINARY_UPLOAD_TIMEOUT_MS = 120_000;
+
+function computeBinaryUploadTimeoutMs(byteSize: number): number {
+  // Generous 16 KB/s worst-case cellular floor with a 2-minute minimum so large
+  // recordings never prematurely abort on slow mobile uplinks, while completely
+  // black-holed sockets still fail cleanly instead of wedging sync forever.
+  const scaled = Math.ceil(Math.max(0, byteSize) / 16_384) * 1000;
+  return Math.max(MIN_BINARY_UPLOAD_TIMEOUT_MS, scaled);
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  if (typeof AbortController === 'undefined' || timeoutMs <= 0) {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Google Drive request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class DriveClient {
   private readonly accessToken: string;
 
@@ -82,6 +120,7 @@ export class DriveClient {
       headers?: Record<string, string>;
       body?: BodyInit;
       ignore404?: boolean;
+      timeoutMs?: number;
     } = {},
   ): Promise<Response> {
     const method = (init.method || 'GET').toUpperCase();
@@ -89,12 +128,17 @@ export class DriveClient {
     const shortUrl = url
       .replace(/^https:\/\/www\.googleapis\.com/, '')
       .slice(0, 260);
+    const timeoutMs = init.timeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS;
     try {
-      const res = await fetch(url, {
-        method: init.method,
-        headers: this.authHeaders(init.headers),
-        body: init.body,
-      });
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: init.method,
+          headers: this.authHeaders(init.headers),
+          body: init.body,
+        },
+        timeoutMs,
+      );
       const durationMs = Date.now() - startedAt;
       if (!res.ok && !(init.ignore404 && res.status === 404)) {
         const parsedErr = await parseErrorResponse(res);
@@ -326,20 +370,56 @@ export class DriveClient {
 
     onProgress?.(0.05);
 
-    const putRes = await fetch(uploadUri, {
-      method: 'PUT',
-      headers: { 'Content-Type': mimeType },
-      body: blob,
-    });
-
-    if (!putRes.ok) throw await parseErrorResponse(putRes);
-    onProgress?.(1);
-    return (await putRes.json()) as DriveFileSummary;
+    const putStartedAt = Date.now();
+    try {
+      const putRes = await fetchWithTimeout(
+        uploadUri,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': mimeType },
+          body: blob,
+        },
+        computeBinaryUploadTimeoutMs(blob.size),
+      );
+      const durationMs = Date.now() - putStartedAt;
+      if (!putRes.ok) {
+        const parsedErr = await parseErrorResponse(putRes);
+        recordSyncDebugEvent('drive_api', 'upload_put_error', {
+          fileName: name,
+          bytes: blob.size,
+          status: putRes.status,
+          durationMs,
+          error: parsedErr.message,
+        });
+        throw parsedErr;
+      }
+      const summary = (await putRes.json()) as DriveFileSummary;
+      recordSyncDebugEvent('drive_api', 'upload_put_ok', {
+        fileName: name,
+        fileId: summary.id,
+        bytes: blob.size,
+        status: putRes.status,
+        durationMs,
+      });
+      onProgress?.(1);
+      return summary;
+    } catch (err) {
+      if (!(err instanceof DriveApiError)) {
+        recordSyncDebugEvent('drive_api', 'upload_put_network_error', {
+          fileName: name,
+          bytes: blob.size,
+          durationMs: Date.now() - putStartedAt,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
+    }
   }
 
   async downloadFileBlob(fileId: string): Promise<Blob> {
     const res = await this.request(
       `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
+      { timeoutMs: DEFAULT_BINARY_DOWNLOAD_TIMEOUT_MS },
     );
     return res.blob();
   }

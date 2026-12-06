@@ -55,6 +55,7 @@ Family members can share either their entire StoryTape Family Library or an indi
      - Pull-and-merge runs automatically before pushing `project.json`: chapter lists perform a chapter-level union merge by chapter ID so neither narrator's chapter is overwritten.
      - Deleted chapters record deletion tombstones (`deletedChapterIds` / tombstone metadata) so a stale device syncing later does not resurrect deleted chapters ("no zombie chapters").
      - Each chapter stores and displays per-chapter narrator attribution (`recordedBy`, e.g., `Read by Mom` / `Read by Dad`) on its chapter card in Book Detail.
+     - **Live In-Book Updates (No Exit & Reopen Required):** While viewing a book in Book Detail, tapping **Sync** (or returning to the app / opening the book / background sync discovering new remote chapters) live-updates the rendered chapter list and active Audiobook Player queue immediately as soon as the remote manifest is pulled—even before subsequent uploads finish or if a later upload fails—without requiring the user to exit and reopen the book.
    - Open a shared library or book as a collaborator with **Listener (`reader`)** access.
    - **Expected:**
      - Displays a clear **Listener** (read-only) badge on the shared book/library.

@@ -2,6 +2,7 @@ import { expect, test, type Page } from './fixtures';
 import {
   createBook,
   createSilentWavBuffer,
+  createTinyPngBuffer,
   recordAndSaveChapter,
 } from './helpers';
 
@@ -1895,5 +1896,272 @@ test.describe('CUJ-09: Multi-User Family Sharing, Invite Links, Picker Unlock, C
 
     await expect(shareBtn).toHaveAttribute('data-share-icon', 'share');
     await expect(shareBtn).not.toHaveClass(/library-share-btn--shared/);
+  });
+
+  test('live-updates open Book Detail when a co-narrator uploads new chapters without exiting, elides unchanged cover.jpg uploads, and hydrates cloud chapters live on Play', async ({
+    page,
+  }) => {
+    const familyLibId = 'family-live-erus-root';
+    const erusFolderId = 'erus-live-folder';
+    const erusMetaId = 'erus-live-meta';
+    const erusCoverId = 'erus-live-cover';
+    const audioCh1Id = 'erus-live-ch1-audio';
+    const audioCh2Id = 'erus-live-ch2-audio';
+    const audioCh3Id = 'erus-live-ch3-audio';
+
+    const wavBytes = createSilentWavBuffer(2);
+    const coverPngBytes = createTinyPngBuffer();
+
+    const makeManifest = (chapters: Array<Record<string, unknown>>, updatedAt: number) => ({
+      schemaVersion: 1,
+      id: 'book-erus-live-1',
+      title: 'Erus și valea generozității',
+      author: 'Alec Blenche',
+      narrator: 'Bogdan & Claudia',
+      dedicatedTo: 'Radu',
+      description: 'Shared family bedtime story',
+      language: 'Romanian',
+      tags: ['Family'],
+      coverColor: '#3D6352',
+      coverFileName: 'cover.jpg',
+      // Deliberately omit coverUpdatedAt (matches real legacy manifest!)
+      createdAt: 1000,
+      updatedAt,
+      recordings: chapters,
+    });
+
+    const ch1 = {
+      id: 'rec-erus-ch1',
+      name: 'Introducere',
+      notes: '',
+      recordedBy: 'Claudia',
+      orderIndex: 0,
+      durationMs: 2000,
+      mimeType: 'audio/wav',
+      extension: 'wav',
+      sampleRate: 44100,
+      bitDepth: 16,
+      channels: 1,
+      fileSizeBytes: wavBytes.byteLength,
+      peaks: [0.3, 0.6],
+      driveFileId: audioCh1Id,
+      driveFileName: '01 - Introducere.wav',
+      createdAt: 1500,
+      updatedAt: 1500,
+    };
+
+    const state: MockDriveState = {
+      driveFiles: new Map([
+        [
+          familyLibId,
+          {
+            id: familyLibId,
+            name: 'StoryTape Audiobooks',
+            mimeType: 'application/vnd.google-apps.folder',
+            ownedByMe: true,
+            shared: true,
+            capabilities: { canEdit: true, canAddChildren: true, canShare: true },
+          },
+        ],
+        [
+          erusFolderId,
+          {
+            id: erusFolderId,
+            name: 'Erus și valea generozității',
+            mimeType: 'application/vnd.google-apps.folder',
+            parents: [familyLibId],
+            ownedByMe: true,
+            shared: true,
+            capabilities: { canEdit: true, canAddChildren: true, canShare: true },
+          },
+        ],
+        [
+          erusCoverId,
+          {
+            id: erusCoverId,
+            name: 'cover.jpg',
+            mimeType: 'image/jpeg',
+            parents: [erusFolderId],
+            ownedByMe: false,
+            binary: coverPngBytes,
+          },
+        ],
+        [
+          audioCh1Id,
+          {
+            id: audioCh1Id,
+            name: '01 - Introducere.wav',
+            mimeType: 'audio/wav',
+            parents: [erusFolderId],
+            ownedByMe: false,
+            binary: wavBytes,
+          },
+        ],
+        [
+          erusMetaId,
+          {
+            id: erusMetaId,
+            name: 'project.json',
+            mimeType: 'application/json',
+            parents: [erusFolderId],
+            ownedByMe: true,
+            content: makeManifest([ch1], 2000),
+          },
+        ],
+      ]),
+      permissions: new Map(),
+      unlockedFolders: new Set([familyLibId, erusFolderId]),
+      pushedManifests: [],
+      writeAttemptsById: [],
+    };
+
+    await stubGoogleIdentity(page);
+    await installMockDriveBackend(
+      page,
+      { displayName: 'Bogdan', emailAddress: 'bogdan@example.com' },
+      state,
+    );
+
+    // Pre-connect Bogdan's Drive account pointing at the shared library root
+    await page.addInitScript(
+      ({ rootId }) => {
+        window.localStorage.setItem(
+          'storytape.googleAuth.v1',
+          JSON.stringify({
+            accessToken: 'e2e-collab-token',
+            expiresAt: Date.now() + 3600_000,
+            grantedScope: 'https://www.googleapis.com/auth/drive',
+            userEmail: 'bogdan@example.com',
+            userName: 'Bogdan',
+            wasConnected: true,
+          }),
+        );
+        window.localStorage.setItem(
+          'storytape.settings.v1',
+          JSON.stringify({
+            driveLibraryMode: 'shared',
+            driveRootFolderId: rootId,
+            driveSharedFolderName: 'StoryTape Audiobooks',
+            driveAccessRole: 'owner',
+          }),
+        );
+      },
+      { rootId: familyLibId },
+    );
+
+    // 1. Launch app -> boot auto-sync pulls Erus with cover and Ch 1 with ZERO redundant writes!
+    await page.goto('./');
+    const erusCard = page.getByText('Erus și valea generozității').first();
+    await expect(erusCard).toBeVisible();
+    await erusCard.click();
+
+    await expect(page.locator('.rec-card__title')).toHaveText(['Introducere']);
+    await expect(page.locator('.rec-card')).toContainText('Claudia');
+    // Zero redundant cover.jpg or project.json writes to Drive on a clean book!
+    expect(state.writeAttemptsById).toEqual([]);
+    expect(state.pushedManifests).toHaveLength(0);
+
+    // 2. While Bogdan stays INSIDE Book Detail (never exiting!), Claudia uploads Chapter 2 to Drive
+    const ch2 = {
+      id: 'rec-erus-ch2',
+      name: 'Valea Generozității',
+      notes: '',
+      recordedBy: 'Claudia',
+      orderIndex: 1,
+      durationMs: 2000,
+      mimeType: 'audio/wav',
+      extension: 'wav',
+      sampleRate: 44100,
+      bitDepth: 16,
+      channels: 1,
+      fileSizeBytes: wavBytes.byteLength,
+      peaks: [0.4, 0.7],
+      driveFileId: audioCh2Id,
+      driveFileName: '02 - Valea Generozității.wav',
+      createdAt: 3000,
+      updatedAt: 3000,
+    };
+    state.driveFiles.set(audioCh2Id, {
+      id: audioCh2Id,
+      name: '02 - Valea Generozității.wav',
+      mimeType: 'audio/wav',
+      parents: [erusFolderId],
+      ownedByMe: false,
+      binary: wavBytes,
+    });
+    state.driveFiles.set(erusMetaId, {
+      id: erusMetaId,
+      name: 'project.json',
+      mimeType: 'application/json',
+      parents: [erusFolderId],
+      ownedByMe: false,
+      content: makeManifest([ch1, ch2], 3500),
+    });
+
+    // Tap Sync inside Book Detail -> Chapter 2 appears LIVE without leaving the book, with ZERO redundant uploads!
+    await page.locator('#sync-book-btn').click();
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Introducere',
+      'Valea Generozității',
+    ]);
+    await expect(page.getByText('Pulled 1 new chapter from Drive')).toBeVisible();
+    expect(state.writeAttemptsById).toEqual([]);
+    expect(state.pushedManifests).toHaveLength(0);
+
+    // 3. While STILL inside Book Detail, Claudia uploads Chapter 3 -> online auto-sync pulls it LIVE with zero clicks!
+    const ch3 = {
+      id: 'rec-erus-ch3',
+      name: 'Povestea de seară',
+      notes: '',
+      recordedBy: 'Claudia',
+      orderIndex: 2,
+      durationMs: 2000,
+      mimeType: 'audio/wav',
+      extension: 'wav',
+      sampleRate: 44100,
+      bitDepth: 16,
+      channels: 1,
+      fileSizeBytes: wavBytes.byteLength,
+      peaks: [0.5, 0.8],
+      driveFileId: audioCh3Id,
+      driveFileName: '03 - Povestea de seară.wav',
+      createdAt: 4000,
+      updatedAt: 4000,
+    };
+    state.driveFiles.set(audioCh3Id, {
+      id: audioCh3Id,
+      name: '03 - Povestea de seară.wav',
+      mimeType: 'audio/wav',
+      parents: [erusFolderId],
+      ownedByMe: false,
+      binary: wavBytes,
+    });
+    state.driveFiles.set(erusMetaId, {
+      id: erusMetaId,
+      name: 'project.json',
+      mimeType: 'application/json',
+      parents: [erusFolderId],
+      ownedByMe: false,
+      content: makeManifest([ch1, ch2, ch3], 4500),
+    });
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('online'));
+    });
+
+    await expect(page.locator('.rec-card__title')).toHaveText([
+      'Introducere',
+      'Valea Generozității',
+      'Povestea de seară',
+    ]);
+    expect(state.writeAttemptsById).toEqual([]);
+
+    // 4. Play cloud_only Chapter 3 -> downloads audio on demand & hydrates card status from cloud_only -> synced LIVE without reload!
+    const ch3Card = page.locator('.rec-card', { hasText: 'Povestea de seară' });
+    await expect(
+      ch3Card.locator('[title="Stored in Google Drive (tap to stream & cache)"]'),
+    ).toBeVisible();
+    await ch3Card.locator('.rec-card__play-area').click();
+    await expect(ch3Card.getByLabel('Synced to Google Drive')).toBeVisible();
   });
 });

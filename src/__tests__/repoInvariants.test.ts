@@ -241,6 +241,7 @@ describe('Repository E2E, CUJ & ADR systemic invariants', () => {
       'syncMerge.z3.formal.test.ts',
       'settingsLifecycle.z3.formal.test.ts',
       'chapterTitleLifecycle.z3.formal.test.ts',
+      'syncCoordinator.z3.formal.test.ts',
     ]) {
       const z3Src = fs.readFileSync(path.join(formalTestsDir, sharedIrZ3File), 'utf8');
       expect(

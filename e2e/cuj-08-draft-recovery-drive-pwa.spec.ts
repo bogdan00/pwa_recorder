@@ -1010,4 +1010,289 @@ test.describe('CUJ-08: Draft Recovery, Google Drive Two-Way Sync & Subpath PWA I
       /Installing update/i,
     );
   });
+
+  test('recovers stranded uploading recordings on reload without showing falsely Synced and auto-finishes upload on launch', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>).google = {
+        accounts: {
+          oauth2: {
+            initTokenClient: (cfg: {
+              callback: (resp: { access_token: string; expires_in: number }) => void;
+            }) => ({
+              requestAccessToken: () => {
+                cfg.callback({ access_token: 'e2e-recover-token', expires_in: 3600 });
+              },
+            }),
+            revoke: () => {},
+          },
+        },
+      };
+    });
+
+    await page.route('https://accounts.google.com/**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: '// mocked GSI',
+      }),
+    );
+
+    const uploadedFiles: string[] = [];
+    let pushedManifestCount = 0;
+
+    await page.route('https://www.googleapis.com/**', async (route) => {
+      const req = route.request();
+      const url = req.url();
+      const method = req.method();
+
+      if (url.includes('/drive/v3/about')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            user: { displayName: 'Story Parent', emailAddress: 'parent@example.com' },
+          }),
+        });
+      }
+      if (url.includes('/drive/v3/files/recover-root-1?fields=')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'recover-root-1',
+            name: 'StoryTape Audiobooks',
+            mimeType: 'application/vnd.google-apps.folder',
+            ownedByMe: true,
+          }),
+        });
+      }
+      if (url.includes('/drive/v3/files/recover-book-folder?fields=')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'recover-book-folder',
+            name: 'My Stranded Book',
+            mimeType: 'application/vnd.google-apps.folder',
+            ownedByMe: true,
+          }),
+        });
+      }
+      if (url.includes('recover-root-1') && url.includes('in+parents')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: 'recover-book-folder',
+                name: 'My Stranded Book',
+                mimeType: 'application/vnd.google-apps.folder',
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes('recover-book-folder') && url.includes('in+parents')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        });
+      }
+      if (url.includes('uploadType=resumable')) {
+        const body = JSON.parse(req.postData() || '{}') as { name?: string };
+        const name = body.name || 'chapter.m4a';
+        uploadedFiles.push(name);
+        return route.fulfill({
+          status: 200,
+          headers: {
+            Location: `https://upload.recover.test/session/${encodeURIComponent(name)}`,
+            'Access-Control-Expose-Headers': 'Location',
+          },
+          body: '',
+        });
+      }
+      if (url.includes('uploadType=multipart')) {
+        pushedManifestCount += 1;
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'recover-meta-1',
+            name: 'project.json',
+            mimeType: 'application/json',
+          }),
+        });
+      }
+      if (url.includes('/drive/v3/files') && method === 'POST') {
+        const body = JSON.parse(req.postData() || '{}') as { name?: string };
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id:
+              body.name === 'StoryTape Audiobooks'
+                ? 'recover-root-1'
+                : 'recover-book-folder',
+            name: body.name,
+            mimeType: 'application/vnd.google-apps.folder',
+          }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ files: [] }),
+      });
+    });
+
+    await page.route('https://upload.recover.test/**', async (route) => {
+      const name = decodeURIComponent(route.request().url().split('/').pop() || 'audio');
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'drive-recovered-audio-1',
+          name,
+          mimeType: 'audio/mp4',
+        }),
+      });
+    });
+
+    // 1. Create a book & chapter offline, then simulate mobile PWA suspension mid-upload
+    //    leaving both book and chapter stranded in syncStatus === 'uploading'
+    await page.goto('./');
+    await createBook(page, { title: 'My Stranded Book' });
+    await recordAndSaveChapter(page, { name: 'Interrupted Chapter' });
+    await expect(page.locator('.rec-card__title')).toHaveText(['Interrupted Chapter']);
+
+    await page.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('storytape-db');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['projects', 'recordings'], 'readwrite');
+        const pStore = tx.objectStore('projects');
+        const rStore = tx.objectStore('recordings');
+        pStore.getAll().onsuccess = (ev) => {
+          const projects = (ev.target as IDBRequest<Array<Record<string, unknown>>>).result;
+          for (const p of projects) {
+            pStore.put({
+              ...p,
+              driveFolderId: 'recover-book-folder',
+              syncStatus: 'uploading',
+            });
+          }
+        };
+        rStore.getAll().onsuccess = (ev) => {
+          const recs = (ev.target as IDBRequest<Array<Record<string, unknown>>>).result;
+          for (const r of recs) {
+            rStore.put({ ...r, syncStatus: 'uploading' });
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    });
+
+    // 2. Reload while disconnected -> startup recovery resets stranded 'uploading' rows to 'pending_upload'
+    await page.reload();
+    await expect(page.locator('.rec-card__title')).toHaveText(['Interrupted Chapter']);
+
+    await expect
+      .poll(async () =>
+        page.evaluate(async () => {
+          const db = await new Promise<IDBDatabase>((resolve, reject) => {
+            const req = indexedDB.open('storytape-db');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          const tx = db.transaction(['projects', 'recordings'], 'readonly');
+          const [projects, recs] = await Promise.all([
+            new Promise<Array<{ syncStatus: string }>>((resolve, reject) => {
+              const r = tx.objectStore('projects').getAll();
+              r.onsuccess = () => resolve(r.result);
+              r.onerror = () => reject(r.error);
+            }),
+            new Promise<Array<{ syncStatus: string }>>((resolve, reject) => {
+              const r = tx.objectStore('recordings').getAll();
+              r.onsuccess = () => resolve(r.result);
+              r.onerror = () => reject(r.error);
+            }),
+          ]);
+          return {
+            projectStatus: projects[0]?.syncStatus,
+            recStatus: recs[0]?.syncStatus,
+          };
+        }),
+      )
+      .toEqual({ projectStatus: 'pending_upload', recStatus: 'pending_upload' });
+
+    // 3. Return with an active Drive session -> app launch auto-sync automatically uploads the recovered chapter!
+    await page.evaluate(() => {
+      window.localStorage.setItem(
+        'storytape.googleAuth.v1',
+        JSON.stringify({
+          accessToken: 'e2e-recover-token',
+          expiresAt: Date.now() + 3600_000,
+          grantedScope: 'https://www.googleapis.com/auth/drive',
+          userEmail: 'parent@example.com',
+          userName: 'Story Parent',
+          wasConnected: true,
+        }),
+      );
+      const settings = JSON.parse(
+        window.localStorage.getItem('storytape.settings.v1') || '{}',
+      );
+      window.localStorage.setItem(
+        'storytape.settings.v1',
+        JSON.stringify({
+          ...settings,
+          driveRootFolderId: 'recover-root-1',
+        }),
+      );
+    });
+
+    await page.reload();
+
+    // Auto-sync finishes uploading the stranded chapter and transitions UI to Synced automatically!
+    await expect
+      .poll(() => uploadedFiles.length, {
+        message: 'auto-sync on launch should upload the recovered stranded chapter',
+      })
+      .toBe(1);
+    expect(uploadedFiles[0]).toMatch(/^01 - Interrupted Chapter\./);
+    await expect
+      .poll(() => pushedManifestCount)
+      .toBeGreaterThanOrEqual(1);
+    await expect(page.locator('#sync-book-btn')).toContainText('Synced');
+
+    await expect
+      .poll(async () =>
+        page.evaluate(async () => {
+          const db = await new Promise<IDBDatabase>((resolve, reject) => {
+            const req = indexedDB.open('storytape-db');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          const tx = db.transaction('recordings', 'readonly');
+          return new Promise<{ syncStatus?: string; driveFileId?: string }>(
+            (resolve, reject) => {
+              const r = tx.objectStore('recordings').getAll();
+              r.onsuccess = () => resolve(r.result[0] ?? {});
+              r.onerror = () => reject(r.error);
+            },
+          );
+        }),
+      )
+      .toMatchObject({
+        syncStatus: 'synced',
+        driveFileId: 'drive-recovered-audio-1',
+      });
+  });
 });

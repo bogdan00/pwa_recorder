@@ -217,14 +217,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         if (
           r.syncStatus === 'pending_upload' ||
           r.syncStatus === 'local_only' ||
-          r.syncStatus === 'error'
+          r.syncStatus === 'error' ||
+          (!isSyncing && r.syncStatus === 'uploading')
         ) {
           count += 1;
         }
       }
     });
     return count;
-  }, [recordingsByProject]);
+  }, [isSyncing, recordingsByProject]);
 
   // Most recent in-progress audiobook for Continue Listening banner
   const continueTarget = useMemo(() => {
@@ -733,7 +734,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 (r) =>
                   r.syncStatus === 'pending_upload' ||
                   r.syncStatus === 'local_only' ||
-                  r.syncStatus === 'error',
+                  r.syncStatus === 'error' ||
+                  (!isSyncing && r.syncStatus === 'uploading'),
               );
 
               const isSelectable = canMergeBook(project);
@@ -770,6 +772,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       coverColor={project.coverColor}
                       hasCover={project.hasCover}
                       coverUpdatedAt={project.coverUpdatedAt}
+                      driveCoverFileId={project.driveCoverFileId}
                       progressRatio={progressRatio}
                     />
                     {selectionMode && isSelectable ? (

@@ -107,7 +107,8 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
         (r) =>
           r.syncStatus === 'pending_upload' ||
           r.syncStatus === 'local_only' ||
-          r.syncStatus === 'error',
+          r.syncStatus === 'error' ||
+          (!isSyncing && r.syncStatus === 'uploading'),
       ));
 
   const handleMove = async (fromIndex: number, delta: -1 | 1) => {
@@ -195,6 +196,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
             coverColor={project.coverColor}
             hasCover={project.hasCover}
             coverUpdatedAt={project.coverUpdatedAt}
+            driveCoverFileId={project.driveCoverFileId}
             className="project-hero__cover"
           />
 
@@ -511,6 +513,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                     isLoading={isActive && player.isLoading}
                     isCompleted={completedIds.has(rec.id)}
                     canSyncDrive={canSyncDrive}
+                    isSyncing={isSyncing}
                     isReadOnly={isReadOnly}
                     onPlay={() => {
                       if (

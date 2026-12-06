@@ -95,3 +95,115 @@ describe('DriveClient access proposals API', () => {
     );
   });
 });
+
+describe('DriveClient resumable upload telemetry & request timeouts', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('logs upload_put_ok telemetry when resumable binary PUT succeeds', async () => {
+    const { clearSyncDebugLog, getSyncDebugLog } = await import('../debugLog');
+    clearSyncDebugLog();
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('', {
+          status: 200,
+          headers: {
+            Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=sess-1',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'uploaded-audio-1',
+            name: '01 - Chapter.m4a',
+            mimeType: 'audio/mp4',
+            size: '12',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new DriveClient('test-token');
+    const uploaded = await client.uploadBinaryResumable(
+      '01 - Chapter.m4a',
+      'audio/mp4',
+      'folder-1',
+      new Blob(['audio-bytes!'], { type: 'audio/mp4' }),
+    );
+
+    expect(uploaded.id).toBe('uploaded-audio-1');
+    const logs = getSyncDebugLog();
+    const putOk = logs.find(
+      (e) => e.category === 'drive_api' && e.event === 'upload_put_ok',
+    );
+    expect(putOk).toBeDefined();
+    expect(putOk?.detail).toMatchObject({
+      fileName: '01 - Chapter.m4a',
+      fileId: 'uploaded-audio-1',
+      status: 200,
+    });
+  });
+
+  it('logs upload_put_error telemetry when resumable binary PUT returns HTTP error', async () => {
+    const { clearSyncDebugLog, getSyncDebugLog } = await import('../debugLog');
+    clearSyncDebugLog();
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('', {
+          status: 200,
+          headers: {
+            Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=sess-err',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('Backend Error', { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new DriveClient('test-token');
+    await expect(
+      client.uploadBinaryResumable(
+        '02 - Chapter.m4a',
+        'audio/mp4',
+        'folder-1',
+        new Blob(['audio-bytes!'], { type: 'audio/mp4' }),
+      ),
+    ).rejects.toThrow(/Backend Error|503/);
+
+    const logs = getSyncDebugLog();
+    const putErr = logs.find(
+      (e) => e.category === 'drive_api' && e.event === 'upload_put_error',
+    );
+    expect(putErr).toBeDefined();
+    expect(putErr?.detail).toMatchObject({
+      fileName: '02 - Chapter.m4a',
+      status: 503,
+    });
+  });
+
+  it('aborts hung Drive metadata requests via timeout signal and throws a descriptive timeout error', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new DriveClient('test-token');
+    const pending = client.verifyFileExists('hung-file');
+    const assertion = expect(pending).rejects.toThrow(/timed out/i);
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    await assertion;
+  });
+});

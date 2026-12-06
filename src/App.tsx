@@ -126,6 +126,7 @@ export interface AppProps {
 interface StoryTapeShellProps extends AppProps {
   registerProgressHandler: (fn: (progress: PlaybackProgress) => void) => void;
   registerProgressClearedHandler: (fn: (projectId: string) => void) => void;
+  registerRecordingHydratedHandler: (fn: (projectId: string) => void) => void;
 }
 
 const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
@@ -135,6 +136,7 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   engineFactory,
   registerProgressHandler,
   registerProgressClearedHandler,
+  registerRecordingHydratedHandler,
 }) => {
   const player = usePlayer();
   const confirm = useConfirm();
@@ -303,6 +305,12 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
   }, [registerProgressClearedHandler, removeProgress]);
 
   useEffect(() => {
+    registerRecordingHydratedHandler(() => {
+      void reloadData();
+    });
+  }, [registerRecordingHydratedHandler, reloadData]);
+
+  useEffect(() => {
     setPwaInstallState(pwaInstallController.getState());
     return pwaInstallController.subscribe(setPwaInstallState);
   }, []);
@@ -378,11 +386,42 @@ const StoryTapeShell: React.FC<StoryTapeShellProps> = ({
     [confirm],
   );
 
+  const playerProjectIdRef = useRef<string | null>(null);
+  playerProjectIdRef.current = player.project?.id ?? null;
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
+  const handleSyncChaptersChanged = useCallback(
+    async (projectId?: string) => {
+      const targetId = projectId ?? playerProjectIdRef.current;
+      if (targetId) {
+        await player.refreshChaptersForProject(targetId);
+      }
+    },
+    [player],
+  );
+
+  const handleSyncProjectRedirected = useCallback(
+    (fromProjectId: string, intoProjectId: string) => {
+      const cur = routeRef.current;
+      if (cur.view === 'book' && cur.projectId === fromProjectId) {
+        replace({ view: 'book', projectId: intoProjectId }, []);
+      }
+    },
+    [replace],
+  );
+
+  const activeBookRouteId = route.view === 'book' ? route.projectId : null;
+
   const drive = useDriveSync({
     settingsRef,
     googleClientId: settings.googleClientId,
+    activeRouteView: route.view,
+    activeBookId: activeBookRouteId,
     onUpdateSettings: handleUpdateSettings,
     reloadData,
+    onChaptersChanged: handleSyncChaptersChanged,
+    onProjectRedirected: handleSyncProjectRedirected,
     showToast,
     onOpenSettings: () => openSettings('drive'),
     onCloseSettings: () => closeOverlay('settings'),
@@ -1631,6 +1670,9 @@ export const App: React.FC<AppProps> = (props) => {
   const progressClearedHandlerRef = useRef<((projectId: string) => void) | null>(
     null,
   );
+  const recordingHydratedHandlerRef = useRef<((projectId: string) => void) | null>(
+    null,
+  );
   const registerProgressHandler = useCallback(
     (fn: (progress: PlaybackProgress) => void) => {
       progressHandlerRef.current = fn;
@@ -1643,11 +1685,20 @@ export const App: React.FC<AppProps> = (props) => {
     },
     [],
   );
+  const registerRecordingHydratedHandler = useCallback(
+    (fn: (projectId: string) => void) => {
+      recordingHydratedHandlerRef.current = fn;
+    },
+    [],
+  );
   const handleProgressUpdated = useCallback((progress: PlaybackProgress) => {
     progressHandlerRef.current?.(progress);
   }, []);
   const handleProgressCleared = useCallback((projectId: string) => {
     progressClearedHandlerRef.current?.(projectId);
+  }, []);
+  const handleRecordingHydrated = useCallback((projectId: string) => {
+    recordingHydratedHandlerRef.current?.(projectId);
   }, []);
 
   return (
@@ -1656,11 +1707,13 @@ export const App: React.FC<AppProps> = (props) => {
         <PlayerProvider
           onProgressUpdated={handleProgressUpdated}
           onProgressCleared={handleProgressCleared}
+          onRecordingHydrated={handleRecordingHydrated}
         >
           <StoryTapeShell
             {...props}
             registerProgressHandler={registerProgressHandler}
             registerProgressClearedHandler={registerProgressClearedHandler}
+            registerRecordingHydratedHandler={registerRecordingHydratedHandler}
           />
         </PlayerProvider>
       </ConfirmProvider>

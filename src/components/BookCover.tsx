@@ -9,6 +9,7 @@ interface BookCoverProps {
   coverColor: string;
   hasCover?: boolean;
   coverUpdatedAt?: number;
+  driveCoverFileId?: string;
   previewUrl?: string | null;
   size?: 'fluid' | 'sm' | 'md' | 'lg';
   progressRatio?: number; // 0..1 optional listening progress
@@ -22,6 +23,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
   coverColor,
   hasCover,
   coverUpdatedAt,
+  driveCoverFileId,
   previewUrl,
   size = 'fluid',
   progressRatio,
@@ -52,7 +54,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
       active = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [projectId, hasCover, coverUpdatedAt, previewUrl]);
+  }, [projectId, hasCover, coverUpdatedAt, driveCoverFileId, previewUrl]);
 
   const imgSrc = previewUrl !== undefined ? previewUrl : loadedUrl;
   const sizeClass = size === 'fluid' ? '' : `book-cover--${size}`;

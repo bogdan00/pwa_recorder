@@ -16,6 +16,7 @@ import {
   putProject,
   putProjectCover,
   putRecording,
+  recoverInterruptedUploads,
   resetDbConnectionForTests,
 } from '../../storage/db';
 import { mergeBooksLocally } from '../../storage/bookMerge';
@@ -32,6 +33,7 @@ import {
   shareLocalBooksIntoSharedLibrary,
   syncAllWithDrive,
   syncMergedBookWithDrive,
+  syncSingleProjectWithDrive,
 } from '../syncService';
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -257,7 +259,7 @@ describe('Google Drive client & two-way syncService', () => {
     const result = await syncAllWithDrive(getDefaultSettings(), undefined, client);
 
     expect(result.rootFolderId).toBe('root-folder-1');
-    expect(result.pushedProjects).toBe(2);
+    expect(result.pushedProjects).toBe(1); // Only the dirty local book; clean freshly-pulled remote book is elided
     expect(result.pushedRecordings).toBe(1);
     expect(result.pulledProjects).toBe(1);
     expect(result.errors).toEqual([]);
@@ -990,7 +992,7 @@ describe('Google Drive client & two-way syncService', () => {
 
     expect(result.errors).toEqual([]);
     expect(result.pulledProjects).toBe(2);
-    expect(result.pushedProjects).toBe(1); // Only the personal book, never the read-only linked book
+    expect(result.pushedProjects).toBe(0); // Neither freshly pulled clean personal book nor read-only linked book needs re-pushing
 
     // Personal book pulled as owner
     const personalBook = await getProject('book-personal');
@@ -1009,15 +1011,9 @@ describe('Google Drive client & two-way syncService', () => {
     expect(linkedRec?.syncStatus).toBe('cloud_only');
     expect(linkedRec?.recordedBy).toBe('Aunt Clara');
 
-    // No uploads targeted the read-only linked book folder
+    // No uploads targeted either the read-only linked book folder or the clean personal book
     expect(uploadBinarySpy).not.toHaveBeenCalled();
-    expect(uploadJsonSpy).toHaveBeenCalledTimes(1);
-    expect(uploadJsonSpy).toHaveBeenCalledWith(
-      'project.json',
-      'personal-book-folder-1',
-      expect.objectContaining({ id: 'book-personal' }),
-      'personal-meta-1',
-    );
+    expect(uploadJsonSpy).not.toHaveBeenCalled();
   });
 
   it('imports a colleague book copy server-side via files.copy, caches cover, records importedFrom, and never writes to the source folder', async () => {
@@ -3821,6 +3817,590 @@ describe('Google Drive client & two-way syncService', () => {
     );
     expect(res.folderFound).toBe(false);
     expect((await getProject(localBook.id))?.driveFolderId).toBeUndefined();
+  });
+
+  it('elides unchanged cover.jpg and project.json writes on sync (even when remote omits coverUpdatedAt), and uploads cover only when replaced', async () => {
+    const projectId = 'book-erus-cover';
+    const remoteMeta: DriveProjectMetadataFile = {
+      schemaVersion: 1,
+      id: projectId,
+      title: 'Erus și valea generozității',
+      author: 'Alec Blenche',
+      narrator: 'Bogdan & Claudia',
+      dedicatedTo: 'Radu',
+      description: 'Bedtime story',
+      language: 'Romanian',
+      tags: ['Family'],
+      coverColor: '#3D6352',
+      coverFileName: 'cover.jpg',
+      // Deliberately omit coverUpdatedAt (matches real Erus manifest created by Claudia!)
+      createdAt: 1000,
+      updatedAt: 2000,
+      recordings: [
+        {
+          id: 'rec-ch1',
+          name: 'Chapter 1',
+          notes: '',
+          orderIndex: 0,
+          durationMs: 12000,
+          mimeType: 'audio/mp4',
+          extension: 'm4a',
+          sampleRate: 48000,
+          bitrateKbps: 128,
+          channels: 1,
+          fileSizeBytes: 512,
+          peaks: [0.2, 0.6],
+          driveFileName: '01 - Chapter 1.m4a',
+          driveFileId: 'drive-rec-ch1',
+          recordedBy: 'Claudia',
+          createdAt: 1500,
+          updatedAt: 1500,
+        },
+      ],
+    };
+
+    let coverUploadCount = 0;
+    let metaUploadCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/root-erus?fields=')) {
+        return jsonResponse({
+          id: 'root-erus',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('/drive/v3/files/erus-folder?fields=')) {
+        return jsonResponse({
+          id: 'erus-folder',
+          name: 'Erus și valea generozității',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('root-erus') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            {
+              id: 'erus-folder',
+              name: 'Erus și valea generozității',
+              mimeType: 'application/vnd.google-apps.folder',
+            },
+          ],
+        });
+      }
+      if (url.includes('erus-folder') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'erus-meta', name: 'project.json', mimeType: 'application/json' },
+            { id: 'erus-cover', name: 'cover.jpg', mimeType: 'image/jpeg' },
+            { id: 'drive-rec-ch1', name: '01 - Chapter 1.m4a', mimeType: 'audio/mp4' },
+          ],
+        });
+      }
+      if (url.includes('/files/erus-meta?alt=media')) {
+        return jsonResponse(remoteMeta);
+      }
+      if (url.includes('/files/erus-cover?alt=media')) {
+        return new Response(new Blob(['claudia-581kb-cover'], { type: 'image/jpeg' }), {
+          status: 200,
+        });
+      }
+      if (url.includes('uploadType=resumable')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { name?: string };
+        if (body.name === 'cover.jpg') coverUploadCount += 1;
+        return new Response('', {
+          status: 200,
+          headers: { Location: `https://upload.example.com/session/${body.name || 'bin'}` },
+        });
+      }
+      if (url.startsWith('https://upload.example.com/session/')) {
+        return jsonResponse({
+          id: 'erus-cover',
+          name: 'cover.jpg',
+          mimeType: 'image/jpeg',
+        });
+      }
+      if (url.includes('uploadType=multipart')) {
+        metaUploadCount += 1;
+        const payload = extractMultipartJsonPayload<DriveProjectMetadataFile>(
+          String(init?.body || ''),
+        );
+        remoteMeta.coverUpdatedAt = payload.coverUpdatedAt;
+        remoteMeta.updatedAt = payload.updatedAt;
+        return jsonResponse({
+          id: 'erus-meta',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-erus' };
+    const client = new DriveClient('test-token');
+
+    // 1. Initial pull downloads cover once and does NOT synthesize a fresh coverUpdatedAt or push back
+    const first = await syncAllWithDrive(settings, undefined, client);
+    expect(first.errors).toEqual([]);
+    expect(first.pulledProjects).toBe(1);
+    expect(first.pushedProjects).toBe(0);
+    expect(coverUploadCount).toBe(0);
+    expect(metaUploadCount).toBe(0);
+
+    const pulled = await getProject(projectId);
+    expect(pulled?.hasCover).toBe(true);
+    expect(pulled?.driveCoverFileId).toBe('erus-cover');
+    expect(pulled?.coverUpdatedAt).toBeUndefined();
+
+    // 2. Repeated single-book sync does ZERO cover uploads and ZERO project.json writes!
+    const second = await syncSingleProjectWithDrive(projectId, settings, undefined, client);
+    expect(second.pushedRecordings).toBe(0);
+    expect(coverUploadCount).toBe(0);
+    expect(metaUploadCount).toBe(0);
+
+    // 3. Replacing the cover locally with a newer coverUpdatedAt uploads cover.jpg + updates project.json once
+    await putProjectCover(projectId, new Blob(['new-cover-jpg'], { type: 'image/jpeg' }));
+    await putProject({
+      ...pulled!,
+      hasCover: true,
+      coverUpdatedAt: 9000,
+      updatedAt: 9000,
+      syncStatus: 'pending_upload',
+    });
+
+    const third = await syncSingleProjectWithDrive(projectId, settings, undefined, client);
+    expect(third.pushedRecordings).toBe(0);
+    expect(coverUploadCount).toBe(1);
+    expect(metaUploadCount).toBe(1);
+
+    // 4. Subsequent sync after cover upload is again a strict zero-write no-op
+    await syncSingleProjectWithDrive(projectId, settings, undefined, client);
+    expect(coverUploadCount).toBe(1);
+    expect(metaUploadCount).toBe(1);
+  });
+
+  it('pulls multiple Drive books in bounded parallel, emits progressive onDataChanged, and skips pushing clean books in syncAllWithDrive', async () => {
+    const cleanBooks = ['book-clean-1', 'book-clean-2'];
+    const dirtyBookId = 'book-dirty-3';
+    await putProject({
+      id: dirtyBookId,
+      title: 'Dirty Book',
+      author: 'Dad',
+      narrator: 'Dad',
+      dedicatedTo: 'Kids',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'folder-dirty-3',
+      driveMetadataFileId: 'meta-dirty-3',
+      syncStatus: 'pending_upload',
+      createdAt: 1000,
+      updatedAt: 5000,
+    });
+
+    let activeManifestFetches = 0;
+    let peakManifestConcurrency = 0;
+    const pushedMetaIds: string[] = [];
+    const dataChangedEvents: Array<string | undefined> = [];
+
+    const makeRemoteMeta = (id: string, title: string, updatedAt: number): DriveProjectMetadataFile => ({
+      schemaVersion: 1,
+      id,
+      title,
+      author: 'Dad',
+      narrator: 'Dad',
+      dedicatedTo: 'Kids',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      createdAt: 1000,
+      updatedAt,
+      recordings: [],
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/root-par?fields=')) {
+        return jsonResponse({
+          id: 'root-par',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('root-par') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'folder-clean-1', name: 'Clean 1', mimeType: 'application/vnd.google-apps.folder' },
+            { id: 'folder-clean-2', name: 'Clean 2', mimeType: 'application/vnd.google-apps.folder' },
+            { id: 'folder-dirty-3', name: 'Dirty Book', mimeType: 'application/vnd.google-apps.folder' },
+          ],
+        });
+      }
+      if (url.includes('folder-clean-1') && url.includes('in+parents')) {
+        return jsonResponse({ files: [{ id: 'meta-clean-1', name: 'project.json', mimeType: 'application/json' }] });
+      }
+      if (url.includes('folder-clean-2') && url.includes('in+parents')) {
+        return jsonResponse({ files: [{ id: 'meta-clean-2', name: 'project.json', mimeType: 'application/json' }] });
+      }
+      if (url.includes('folder-dirty-3') && url.includes('in+parents')) {
+        return jsonResponse({ files: [{ id: 'meta-dirty-3', name: 'project.json', mimeType: 'application/json' }] });
+      }
+      if (url.includes('/drive/v3/files/folder-dirty-3?fields=')) {
+        return jsonResponse({
+          id: 'folder-dirty-3',
+          name: 'Dirty Book',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('?alt=media') && url.includes('meta-')) {
+        activeManifestFetches += 1;
+        peakManifestConcurrency = Math.max(peakManifestConcurrency, activeManifestFetches);
+        // Yield briefly on the microtask/timer queue so concurrent workers overlap deterministically
+        await new Promise((r) => setTimeout(r, 15));
+        activeManifestFetches -= 1;
+
+        if (url.includes('meta-clean-1')) return jsonResponse(makeRemoteMeta('book-clean-1', 'Clean 1', 2000));
+        if (url.includes('meta-clean-2')) return jsonResponse(makeRemoteMeta('book-clean-2', 'Clean 2', 2000));
+        if (url.includes('meta-dirty-3')) return jsonResponse(makeRemoteMeta(dirtyBookId, 'Dirty Book', 2000));
+      }
+      if (url.includes('uploadType=multipart')) {
+        const payload = extractMultipartJsonPayload<DriveProjectMetadataFile>(String(init?.body || ''));
+        pushedMetaIds.push(payload.id);
+        return jsonResponse({ id: 'meta-dirty-3', name: 'project.json', mimeType: 'application/json' });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-par' };
+    const result = await syncAllWithDrive(
+      settings,
+      undefined,
+      new DriveClient('test-token'),
+      (pid) => {
+        dataChangedEvents.push(pid);
+      },
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(peakManifestConcurrency).toBeGreaterThanOrEqual(2);
+    expect(result.pulledProjects).toBe(2);
+    expect(result.pushedProjects).toBe(1);
+    expect(pushedMetaIds).toEqual([dirtyBookId]);
+    for (const cleanId of cleanBooks) {
+      expect(await getProject(cleanId)).toBeDefined();
+      expect(dataChangedEvents).toContain(cleanId);
+    }
+  });
+
+  it('emits onDataChanged for newly pulled collaborator chapters before a local upload error, verifies book folder only once, and never leaves project stuck in uploading', async () => {
+    const projectId = 'book-live-partial';
+    await putProject({
+      id: projectId,
+      title: 'Erus Live Book',
+      author: 'Alec',
+      narrator: 'Bogdan',
+      dedicatedTo: 'Radu',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'folder-live-1',
+      driveMetadataFileId: 'meta-live-1',
+      syncStatus: 'pending_upload',
+      createdAt: 1000,
+      updatedAt: 3000,
+    });
+    await putRecording(
+      {
+        id: 'rec-local-fail',
+        projectId,
+        name: 'Local Chapter 2',
+        notes: '',
+        orderIndex: 1,
+        durationMs: 10000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 48000,
+        bitrateKbps: 128,
+        channels: 1,
+        fileSizeBytes: 12,
+        peaks: [0.3],
+        syncStatus: 'pending_upload',
+        createdAt: 3000,
+        updatedAt: 3000,
+      },
+      new Blob(['local-m4a-12'], { type: 'audio/mp4' }),
+    );
+
+    const remoteMeta: DriveProjectMetadataFile = {
+      schemaVersion: 1,
+      id: projectId,
+      title: 'Erus Live Book',
+      author: 'Alec',
+      narrator: 'Bogdan',
+      dedicatedTo: 'Radu',
+      description: '',
+      language: 'Romanian',
+      tags: [],
+      coverColor: '#3D6352',
+      createdAt: 1000,
+      updatedAt: 2500,
+      recordings: [
+        {
+          id: 'rec-claudia-new',
+          name: 'Claudia Chapter 1',
+          notes: '',
+          orderIndex: 0,
+          durationMs: 20000,
+          mimeType: 'audio/mp4',
+          extension: 'm4a',
+          sampleRate: 48000,
+          bitrateKbps: 128,
+          channels: 1,
+          fileSizeBytes: 1024,
+          peaks: [0.4],
+          driveFileName: '01 - Claudia Chapter 1.m4a',
+          driveFileId: 'drive-claudia-1',
+          recordedBy: 'Claudia',
+          createdAt: 2500,
+          updatedAt: 2500,
+        },
+      ],
+    };
+
+    let folderVerifyCalls = 0;
+    const observedChaptersOnLiveChange: string[][] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/root-live?fields=')) {
+        return jsonResponse({
+          id: 'root-live',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('root-live') && url.includes('in+parents')) {
+        return jsonResponse({ files: [] });
+      }
+      if (url.includes('/drive/v3/files/folder-live-1?fields=')) {
+        folderVerifyCalls += 1;
+        return jsonResponse({
+          id: 'folder-live-1',
+          name: 'Erus Live Book',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('folder-live-1') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'meta-live-1', name: 'project.json', mimeType: 'application/json' },
+            { id: 'drive-claudia-1', name: '01 - Claudia Chapter 1.m4a', mimeType: 'audio/mp4' },
+          ],
+        });
+      }
+      if (url.includes('/files/meta-live-1?alt=media')) {
+        return jsonResponse(remoteMeta);
+      }
+      if (url.includes('uploadType=resumable')) {
+        throw new TypeError('Failed to fetch');
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-live' };
+    await expect(
+      syncSingleProjectWithDrive(
+        projectId,
+        settings,
+        undefined,
+        new DriveClient('test-token'),
+        async (pid) => {
+          if (pid === projectId) {
+            const recs = await listProjectRecordings(projectId);
+            observedChaptersOnLiveChange.push(recs.map((r) => r.id));
+          }
+        },
+      ),
+    ).rejects.toThrow(/Failed to fetch/);
+
+    // Folder verification happened only once (no duplicate RTT!)
+    expect(folderVerifyCalls).toBe(1);
+    // Live callback fired immediately after pull with Claudia's new chapter BEFORE upload failed
+    expect(observedChaptersOnLiveChange.length).toBeGreaterThanOrEqual(1);
+    expect(observedChaptersOnLiveChange[0]).toContain('rec-claudia-new');
+
+    // Claudia's chapter is safely persisted in IndexedDB
+    expect((await getRecording('rec-claudia-new'))?.recordedBy).toBe('Claudia');
+    // Neither project nor failed recording is left stranded in 'uploading'
+    expect((await getProject(projectId))?.syncStatus).toBe('error');
+    expect((await getRecording('rec-local-fail'))?.syncStatus).toBe('error');
+  });
+
+  it('recovers a stranded uploading chapter whose binary already landed on Drive and adopts it in-place with zero duplicate upload', async () => {
+    const { computeBytesMd5Hex } = await import('../../audio/chapterIngestion');
+    const rawBytes = new Uint8Array([0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98]);
+    const audioMd5 = computeBytesMd5Hex(rawBytes);
+    const projectId = 'book-stranded-adopt';
+    const audioBytes = new Blob([rawBytes], { type: 'audio/mp4' });
+    await putProject({
+      id: projectId,
+      title: 'My test book',
+      author: 'Dad',
+      narrator: 'Dad',
+      dedicatedTo: 'Kids',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      hasCover: false,
+      driveFolderId: 'folder-adopt-1',
+      driveMetadataFileId: 'meta-adopt-1',
+      syncStatus: 'uploading', // stranded by mobile PWA background suspension!
+      createdAt: 1000,
+      updatedAt: 4000,
+    });
+    await putRecording(
+      {
+        id: 'rec-stranded-ch1',
+        projectId,
+        name: 'Salut si mai faci',
+        notes: '',
+        orderIndex: 0,
+        durationMs: 15000,
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        sampleRate: 48000,
+        bitrateKbps: 128,
+        channels: 1,
+        fileSizeBytes: audioBytes.size,
+        peaks: [0.5],
+        syncStatus: 'uploading', // stranded mid-flight after PUT completed on Drive!
+        createdAt: 4000,
+        updatedAt: 4000,
+      },
+      audioBytes,
+    );
+
+    const remoteMeta: DriveProjectMetadataFile = {
+      schemaVersion: 1,
+      id: projectId,
+      title: 'My test book',
+      author: 'Dad',
+      narrator: 'Dad',
+      dedicatedTo: 'Kids',
+      description: '',
+      language: 'English',
+      tags: [],
+      coverColor: '#3D6352',
+      createdAt: 1000,
+      updatedAt: 2000,
+      recordings: [],
+    };
+
+    const uploadedManifests: DriveProjectMetadataFile[] = [];
+    let resumableUploadCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/drive/v3/files/root-adopt?fields=')) {
+        return jsonResponse({
+          id: 'root-adopt',
+          name: 'StoryTape Audiobooks',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('root-adopt') && url.includes('in+parents')) {
+        return jsonResponse({ files: [] });
+      }
+      if (url.includes('/drive/v3/files/folder-adopt-1?fields=')) {
+        return jsonResponse({
+          id: 'folder-adopt-1',
+          name: 'My test book',
+          mimeType: 'application/vnd.google-apps.folder',
+          ownedByMe: true,
+        });
+      }
+      if (url.includes('folder-adopt-1') && url.includes('in+parents')) {
+        return jsonResponse({
+          files: [
+            { id: 'meta-adopt-1', name: 'project.json', mimeType: 'application/json' },
+            {
+              id: 'drive-existing-orphan-binary',
+              name: '01 - Salut si mai faci.m4a',
+              mimeType: 'audio/mp4',
+              size: String(audioBytes.size),
+              md5Checksum: audioMd5,
+            },
+          ],
+        });
+      }
+      if (url.includes('/files/meta-adopt-1?alt=media')) {
+        return jsonResponse(remoteMeta);
+      }
+      if (url.includes('uploadType=resumable')) {
+        resumableUploadCalls += 1;
+        throw new Error('Should adopt existing Drive binary instead of uploading a duplicate');
+      }
+      if (url.includes('uploadType=multipart')) {
+        uploadedManifests.push(
+          extractMultipartJsonPayload<DriveProjectMetadataFile>(String(init?.body || '')),
+        );
+        return jsonResponse({
+          id: 'meta-adopt-1',
+          name: 'project.json',
+          mimeType: 'application/json',
+        });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    // Startup recovery un-sticks stranded rows
+    const recovered = await recoverInterruptedUploads();
+    expect(recovered).toBe(2);
+
+    const settings = { ...getDefaultSettings(), driveRootFolderId: 'root-adopt' };
+    const res = await syncSingleProjectWithDrive(
+      projectId,
+      settings,
+      undefined,
+      new DriveClient('test-token'),
+    );
+
+    expect(resumableUploadCalls).toBe(0);
+    expect(res.pushedRecordings).toBe(0);
+    const finalRec = await getRecording('rec-stranded-ch1');
+    expect(finalRec?.syncStatus).toBe('synced');
+    expect(finalRec?.driveFileId).toBe('drive-existing-orphan-binary');
+    expect((await getProject(projectId))?.syncStatus).toBe('synced');
+    expect(uploadedManifests).toHaveLength(1);
+    expect(uploadedManifests[0].recordings).toHaveLength(1);
+    expect(uploadedManifests[0].recordings[0].driveFileId).toBe(
+      'drive-existing-orphan-binary',
+    );
   });
 });
 

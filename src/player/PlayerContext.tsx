@@ -93,12 +93,14 @@ interface PlayerProviderProps {
   children: React.ReactNode;
   onProgressUpdated?: (progress: import('../types/models').PlaybackProgress) => void;
   onProgressCleared?: (projectId: string) => void;
+  onRecordingHydrated?: (projectId: string) => void;
 }
 
 export const PlayerProvider: React.FC<PlayerProviderProps> = ({
   children,
   onProgressUpdated,
   onProgressCleared,
+  onRecordingHydrated,
 }) => {
   const nav = useOptionalAppNavigation();
   const navRef = useRef(nav);
@@ -115,6 +117,8 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
   onProgressUpdatedRef.current = onProgressUpdated;
   const onProgressClearedRef = useRef(onProgressCleared);
   onProgressClearedRef.current = onProgressCleared;
+  const onRecordingHydratedRef = useRef(onRecordingHydrated);
+  onRecordingHydratedRef.current = onRecordingHydrated;
 
   const [project, setProject] = useState<BookProject | null>(null);
   const [chapters, setChapters] = useState<Recording[]>([]);
@@ -334,6 +338,7 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
               setDuration(hydratedRec.durationMs / 1000);
             }
           }
+          onRecordingHydratedRef.current?.(proj.id);
         }
         if (!blob) {
           throw new Error(

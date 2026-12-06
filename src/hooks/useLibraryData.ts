@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveDraft,
   BookProject,
@@ -10,6 +10,7 @@ import {
   listDrafts,
   listPlaybackProgress,
   listProjects,
+  recoverInterruptedUploads,
 } from '../storage/db';
 
 export function useLibraryData() {
@@ -18,13 +19,19 @@ export function useLibraryData() {
   const [progressList, setProgressList] = useState<PlaybackProgress[]>([]);
   const [drafts, setDrafts] = useState<ActiveDraft[]>([]);
 
+  // Monotonic sequence guard so an older overlapping IndexedDB snapshot can
+  // never overwrite a fresher reload (ADR-05 Invariant #10).
+  const reloadSeqRef = useRef(0);
+
   const reloadData = useCallback(async () => {
+    const seq = ++reloadSeqRef.current;
     const [proj, recs, prog, dr] = await Promise.all([
       listProjects(),
       listAllRecordings(),
       listPlaybackProgress(),
       listDrafts(),
     ]);
+    if (seq !== reloadSeqRef.current) return;
     setProjects(proj);
     setAllRecordings(recs);
     setProgressList(prog);
@@ -32,7 +39,17 @@ export function useLibraryData() {
   }, []);
 
   useEffect(() => {
-    void reloadData();
+    let active = true;
+    void (async () => {
+      // Recover any books/recordings stranded in `syncStatus: 'uploading'` by a
+      // killed/suspended previous browser session before rendering initial state.
+      await recoverInterruptedUploads().catch(() => {});
+      if (!active) return;
+      await reloadData();
+    })();
+    return () => {
+      active = false;
+    };
   }, [reloadData]);
 
   const upsertProgress = useCallback((next: PlaybackProgress) => {

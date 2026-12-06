@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppSettings, SharedBookLink } from '../types/models';
 import {
   deleteProject,
@@ -15,6 +15,13 @@ import {
   parseJoinInviteInput,
 } from '../drive/shareUtils';
 import {
+  createInitialSyncCoordinatorState,
+  reduceSyncCoordinator,
+  type SyncCoordinatorState,
+  type SyncJob,
+  type SyncRequestSource,
+} from '../drive/syncCoordinator';
+import {
   importSharedBookIntoLibrary,
   inspectSharedDriveFolder,
   isUnsharedPersonalBook,
@@ -27,12 +34,21 @@ import {
 } from '../drive/syncService';
 
 export type JoinBookMode = 'import' | 'link';
+export type SyncRouteView = 'library' | 'book' | 'record' | 'compare' | 'mic-compare';
+
+const FULL_AUTO_SYNC_COOLDOWN_MS = 20_000;
+const BOOK_AUTO_SYNC_COOLDOWN_MS = 15_000;
+const OPEN_BOOK_POLL_INTERVAL_MS = 45_000;
 
 export interface UseDriveSyncOptions {
   settingsRef: React.MutableRefObject<AppSettings>;
   googleClientId: string;
+  activeRouteView?: SyncRouteView;
+  activeBookId?: string | null;
   onUpdateSettings: (next: AppSettings) => void;
   reloadData: () => Promise<void>;
+  onChaptersChanged?: (projectId?: string) => Promise<void> | void;
+  onProjectRedirected?: (fromProjectId: string, intoProjectId: string) => void;
   showToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
   onOpenSettings: () => void;
   onCloseSettings: () => void;
@@ -56,8 +72,12 @@ export function needsReconnectToDrive(): boolean {
 export function useDriveSync({
   settingsRef,
   googleClientId,
+  activeRouteView = 'library',
+  activeBookId = null,
   onUpdateSettings,
   reloadData,
+  onChaptersChanged,
+  onProjectRedirected,
   showToast,
   onOpenSettings,
   onCloseSettings,
@@ -74,56 +94,247 @@ export function useDriveSync({
   );
   const [isJoiningShare, setIsJoiningShare] = useState(false);
 
+  const coordinatorRef = useRef<SyncCoordinatorState>(
+    createInitialSyncCoordinatorState(activeRouteView === 'record'),
+  );
+  const activeLoopPromiseRef = useRef<Promise<void> | null>(null);
+  const lastFullSyncAtRef = useRef(0);
+  const lastBookSyncAtRef = useRef<Map<string, number>>(new Map());
+  const bootAutoSyncTriggeredRef = useRef(false);
+
+  const activeRouteViewRef = useRef<SyncRouteView>(activeRouteView);
+  activeRouteViewRef.current = activeRouteView;
+  const activeBookIdRef = useRef<string | null>(activeBookId);
+  activeBookIdRef.current = activeBookId;
+  const onChaptersChangedRef = useRef(onChaptersChanged);
+  onChaptersChangedRef.current = onChaptersChanged;
+  const onProjectRedirectedRef = useRef(onProjectRedirected);
+  onProjectRedirectedRef.current = onProjectRedirected;
+
+  useEffect(() => {
+    const actionType =
+      activeRouteView === 'record' ? 'enter_studio' : 'leave_studio';
+    const next = reduceSyncCoordinator(coordinatorRef.current, {
+      type: actionType,
+    });
+    coordinatorRef.current = next.state;
+  }, [activeRouteView]);
+
   useEffect(() => {
     googleAuth.configure(googleClientId);
     return googleAuth.subscribe(setAuthState);
   }, [googleClientId]);
 
-  const handleSyncAll = useCallback(
-    async (overrideSettings?: AppSettings) => {
-      if (isSyncing) return;
-      if (!canAutoSyncDrive()) {
-        onOpenSettings();
-        showToast('Connect Google Drive in Settings to sync');
+  const notifyDataChanged = useCallback(
+    async (projectId?: string) => {
+      await reloadData();
+      await onChaptersChangedRef.current?.(projectId);
+    },
+    [reloadData],
+  );
+
+  const executeSyncJob = useCallback(
+    async (job: SyncJob) => {
+      if (!canAutoSyncDrive()) return;
+      const activeSettings = job.overrideSettings ?? settingsRef.current;
+
+      if (job.kind === 'all') {
+        setSyncStatusMessage('Syncing with Google Drive…');
+        try {
+          const result = await syncAllWithDrive(
+            activeSettings,
+            (u) => setSyncStatusMessage(u.message),
+            undefined,
+            notifyDataChanged,
+          );
+          const now = Date.now();
+          lastFullSyncAtRef.current = now;
+          if (
+            result.rootFolderId !== activeSettings.driveRootFolderId ||
+            result.rootAccessRole !== activeSettings.driveAccessRole
+          ) {
+            onUpdateSettings({
+              ...activeSettings,
+              driveRootFolderId: result.rootFolderId,
+              driveAccessRole: result.rootAccessRole,
+            });
+          }
+          if (!job.silent) {
+            if (result.errors.length > 0) {
+              showToast(`Synced with ${result.errors.length} error(s)`);
+            } else {
+              showToast(
+                result.pushedRecordings > 0 || result.pulledProjects > 0
+                  ? `Drive synced (${result.pushedRecordings} uploaded, ${result.pulledProjects} pulled)`
+                  : 'Google Drive is up to date',
+              );
+            }
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Google Drive sync failed';
+          setSyncStatusMessage(msg);
+          if (!job.silent) showToast(msg);
+        } finally {
+          await notifyDataChanged();
+        }
         return;
       }
 
-      const activeSettings = overrideSettings ?? settingsRef.current;
-      setIsSyncing(true);
-      setSyncStatusMessage('Syncing with Google Drive…');
-      try {
-        const result = await syncAllWithDrive(activeSettings, (u) =>
-          setSyncStatusMessage(u.message),
-        );
-        if (
-          result.rootFolderId !== activeSettings.driveRootFolderId ||
-          result.rootAccessRole !== activeSettings.driveAccessRole
-        ) {
-          onUpdateSettings({
-            ...activeSettings,
-            driveRootFolderId: result.rootFolderId,
-            driveAccessRole: result.rootAccessRole,
-          });
-        }
-        await reloadData();
-        if (result.errors.length > 0) {
-          showToast(`Synced with ${result.errors.length} error(s)`);
-        } else {
-          showToast(
-            result.pushedRecordings > 0 || result.pulledProjects > 0
-              ? `Drive synced (${result.pushedRecordings} uploaded, ${result.pulledProjects} pulled)`
-              : 'Google Drive is up to date',
+      if (job.kind === 'merged' && job.projectId) {
+        setSyncStatusMessage('Syncing merged book to Google Drive…');
+        try {
+          const res = await syncMergedBookWithDrive(
+            job.projectId,
+            activeSettings,
+            (u) => setSyncStatusMessage(u.message),
+            undefined,
+            notifyDataChanged,
           );
+          lastBookSyncAtRef.current.set(job.projectId, Date.now());
+          if (res.rootFolderId !== activeSettings.driveRootFolderId) {
+            onUpdateSettings({
+              ...activeSettings,
+              driveRootFolderId: res.rootFolderId,
+            });
+          }
+          if (!job.silent) {
+            showToast('Merged book synced to Google Drive');
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Could not sync merged book';
+          setSyncStatusMessage(msg);
+          if (!job.silent) showToast(msg);
+        } finally {
+          await notifyDataChanged(job.projectId);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Google Drive sync failed';
-        setSyncStatusMessage(msg);
-        showToast(msg);
+        return;
+      }
+
+      if (job.kind === 'project' && job.projectId) {
+        setSyncStatusMessage('Syncing book to Google Drive…');
+        let effectiveProjectId = job.projectId;
+        try {
+          const res = await syncSingleProjectWithDrive(
+            job.projectId,
+            activeSettings,
+            (u) => setSyncStatusMessage(u.message),
+            undefined,
+            notifyDataChanged,
+          );
+          effectiveProjectId = res.resolvedProjectId ?? job.projectId;
+          const now = Date.now();
+          lastBookSyncAtRef.current.set(job.projectId, now);
+          lastBookSyncAtRef.current.set(effectiveProjectId, now);
+          if (res.rootFolderId !== activeSettings.driveRootFolderId) {
+            onUpdateSettings({
+              ...activeSettings,
+              driveRootFolderId: res.rootFolderId,
+            });
+          }
+          if (res.resolvedProjectId && res.resolvedProjectId !== job.projectId) {
+            onProjectRedirectedRef.current?.(job.projectId, res.resolvedProjectId);
+          }
+          if (!job.silent) {
+            const pulledChapters = res.pulledChapters ?? 0;
+            if (res.sourceUnavailable) {
+              showToast('Original source is unavailable — your copy stays safe');
+            } else if (res.mirroredChapters && res.mirroredChapters > 0) {
+              showToast(
+                `Mirrored ${res.mirroredChapters} new ${res.mirroredChapters === 1 ? 'chapter' : 'chapters'}`,
+              );
+            } else if (res.mirroredChapters === 0) {
+              showToast('Imported book is up to date');
+            } else if (res.pushedRecordings > 0 && pulledChapters > 0) {
+              showToast(
+                `Book synced (${res.pushedRecordings} uploaded, ${pulledChapters} pulled)`,
+              );
+            } else if (pulledChapters > 0) {
+              showToast(
+                `Pulled ${pulledChapters} new ${pulledChapters === 1 ? 'chapter' : 'chapters'} from Drive`,
+              );
+            } else if (res.pushedRecordings > 0) {
+              showToast('Book synced to Google Drive');
+            } else if (res.pulledUpdates) {
+              showToast('Updated book from Google Drive');
+            } else {
+              showToast('Book is up to date');
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Drive sync failed';
+          setSyncStatusMessage(msg);
+          if (!job.silent) showToast(msg);
+        } finally {
+          await notifyDataChanged(effectiveProjectId);
+        }
+      }
+    },
+    [notifyDataChanged, onUpdateSettings, settingsRef, showToast],
+  );
+
+  const runSyncLoop = useCallback(
+    async (initialJob: SyncJob): Promise<void> => {
+      setIsSyncing(true);
+      try {
+        let currentJob: SyncJob | null = initialJob;
+        while (currentJob) {
+          await executeSyncJob(currentJob);
+          const next = reduceSyncCoordinator(coordinatorRef.current, {
+            type: 'complete_active',
+          });
+          coordinatorRef.current = next.state;
+          currentJob = next.startJob;
+        }
       } finally {
+        activeLoopPromiseRef.current = null;
         setIsSyncing(false);
       }
     },
-    [isSyncing, onOpenSettings, onUpdateSettings, reloadData, settingsRef, showToast],
+    [executeSyncJob],
+  );
+
+  const enqueueSyncJob = useCallback(
+    (job: SyncJob): Promise<void> => {
+      const transition = reduceSyncCoordinator(coordinatorRef.current, {
+        type: 'request',
+        job,
+      });
+      coordinatorRef.current = transition.state;
+      if (transition.startJob) {
+        const loopPromise = runSyncLoop(transition.startJob);
+        activeLoopPromiseRef.current = loopPromise;
+        return loopPromise;
+      }
+      return activeLoopPromiseRef.current ?? Promise.resolve();
+    },
+    [runSyncLoop],
+  );
+
+  const handleSyncAll = useCallback(
+    async (
+      overrideSettings?: AppSettings,
+      options?: { silent?: boolean; source?: SyncRequestSource },
+    ) => {
+      const silent = options?.silent ?? false;
+      const source: SyncRequestSource = options?.source ?? (silent ? 'auto' : 'user');
+      if (!canAutoSyncDrive()) {
+        if (!silent) {
+          onOpenSettings();
+          showToast('Connect Google Drive in Settings to sync');
+        }
+        return;
+      }
+      bootAutoSyncTriggeredRef.current = true;
+      await enqueueSyncJob({
+        kind: 'all',
+        silent,
+        source,
+        overrideSettings,
+      });
+    },
+    [enqueueSyncJob, onOpenSettings, showToast],
   );
 
   const handleSharePersonalBooksToLibrary = useCallback(
@@ -158,7 +369,6 @@ export function useDriveSync({
           activeSettings,
           { onProgress: (u) => setSyncStatusMessage(u.message) },
         );
-        await reloadData();
         if (res.errors.length > 0) {
           showToast(
             `Shared ${res.sharedProjects} book(s) with ${res.errors.length} error(s)`,
@@ -174,54 +384,193 @@ export function useDriveSync({
         setSyncStatusMessage(msg);
         showToast(msg);
       } finally {
+        await notifyDataChanged();
         setIsSyncing(false);
       }
     },
-    [onOpenSettings, reloadData, settingsRef, showToast],
+    [notifyDataChanged, onOpenSettings, settingsRef, showToast],
   );
 
   const handleSyncProject = useCallback(
-    async (projectId: string, silent = false) => {
+    async (
+      projectId: string,
+      silent = false,
+      source: SyncRequestSource = silent ? 'mutation' : 'user',
+    ) => {
       if (!canAutoSyncDrive()) return;
-      const activeSettings = settingsRef.current;
-      setIsSyncing(true);
-      setSyncStatusMessage('Syncing book to Google Drive…');
-      try {
-        const res = await syncSingleProjectWithDrive(
-          projectId,
-          activeSettings,
-          (u) => setSyncStatusMessage(u.message),
-        );
-        if (res.rootFolderId !== activeSettings.driveRootFolderId) {
-          onUpdateSettings({
-            ...activeSettings,
-            driveRootFolderId: res.rootFolderId,
-          });
-        }
-        await reloadData();
-        if (!silent) {
-          if (res.sourceUnavailable) {
-            showToast('Original source is unavailable — your copy stays safe');
-          } else if (res.mirroredChapters && res.mirroredChapters > 0) {
-            showToast(
-              `Mirrored ${res.mirroredChapters} new ${res.mirroredChapters === 1 ? 'chapter' : 'chapters'}`,
-            );
-          } else if (res.mirroredChapters === 0) {
-            showToast('Imported book is up to date');
-          } else {
-            showToast('Book synced to Google Drive');
-          }
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Drive sync failed';
-        setSyncStatusMessage(msg);
-        if (!silent) showToast(msg);
-      } finally {
-        setIsSyncing(false);
-      }
+      await enqueueSyncJob({
+        kind: 'project',
+        projectId,
+        silent,
+        source,
+      });
     },
-    [onUpdateSettings, reloadData, settingsRef, showToast],
+    [enqueueSyncJob],
   );
+
+  // Automatic silent background sync on app launch / auth ready (ADR-05 Invariant #10)
+  useEffect(() => {
+    if (authState.status === 'disconnected' || authState.status === 'unconfigured') {
+      bootAutoSyncTriggeredRef.current = false;
+      return;
+    }
+    if (
+      authState.status !== 'connected' ||
+      authState.isRefreshing ||
+      bootAutoSyncTriggeredRef.current ||
+      activeRouteView === 'record'
+    ) {
+      return;
+    }
+    bootAutoSyncTriggeredRef.current = true;
+    if (activeRouteView === 'book' && activeBookId) {
+      void enqueueSyncJob({
+        kind: 'project',
+        projectId: activeBookId,
+        silent: true,
+        source: 'auto',
+      });
+    } else {
+      void enqueueSyncJob({
+        kind: 'all',
+        silent: true,
+        source: 'auto',
+      });
+    }
+  }, [
+    activeBookId,
+    activeRouteView,
+    authState.isRefreshing,
+    authState.status,
+    enqueueSyncJob,
+  ]);
+
+  // Automatic silent pull when opening a book (respects cooldown after recent sync)
+  useEffect(() => {
+    if (
+      activeRouteView !== 'book' ||
+      !activeBookId ||
+      !canAutoSyncDrive() ||
+      authState.isRefreshing
+    ) {
+      return;
+    }
+    const lastSynced = Math.max(
+      lastFullSyncAtRef.current,
+      lastBookSyncAtRef.current.get(activeBookId) ?? 0,
+    );
+    if (Date.now() - lastSynced < BOOK_AUTO_SYNC_COOLDOWN_MS) {
+      return;
+    }
+    void enqueueSyncJob({
+      kind: 'project',
+      projectId: activeBookId,
+      silent: true,
+      source: 'auto',
+    });
+  }, [
+    activeBookId,
+    activeRouteView,
+    authState.hasPersistentRefresh,
+    authState.isRefreshing,
+    authState.status,
+    enqueueSyncJob,
+  ]);
+
+  // Automatic silent sync on returning from background (`visibilitychange`) or
+  // regaining network (`online`), plus periodic live check while viewing a book.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+    const triggerBackgroundSync = (bypassCooldown: boolean) => {
+      if (activeRouteViewRef.current === 'record') return;
+      if (!canAutoSyncDrive()) return;
+      const now = Date.now();
+      const view = activeRouteViewRef.current;
+      const bookId = activeBookIdRef.current;
+
+      if (view === 'book' && bookId) {
+        const lastSynced = Math.max(
+          lastFullSyncAtRef.current,
+          lastBookSyncAtRef.current.get(bookId) ?? 0,
+        );
+        if (!bypassCooldown && now - lastSynced < BOOK_AUTO_SYNC_COOLDOWN_MS) {
+          return;
+        }
+        void enqueueSyncJob({
+          kind: 'project',
+          projectId: bookId,
+          silent: true,
+          source: 'auto',
+        });
+      } else {
+        if (
+          !bypassCooldown &&
+          now - lastFullSyncAtRef.current < FULL_AUTO_SYNC_COOLDOWN_MS
+        ) {
+          return;
+        }
+        void enqueueSyncJob({
+          kind: 'all',
+          silent: true,
+          source: 'auto',
+        });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerBackgroundSync(false);
+      }
+    };
+    const onOnline = () => {
+      triggerBackgroundSync(true);
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [enqueueSyncJob]);
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      activeRouteView !== 'book' ||
+      !activeBookId ||
+      !canAutoSyncDrive()
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (
+        document.visibilityState !== 'visible' ||
+        activeRouteViewRef.current !== 'book' ||
+        !canAutoSyncDrive()
+      ) {
+        return;
+      }
+      const bookId = activeBookIdRef.current;
+      if (!bookId) return;
+      void enqueueSyncJob({
+        kind: 'project',
+        projectId: bookId,
+        silent: true,
+        source: 'auto',
+      });
+    }, OPEN_BOOK_POLL_INTERVAL_MS);
+
+    return () => window.clearInterval(timer);
+  }, [
+    activeBookId,
+    activeRouteView,
+    authState.hasPersistentRefresh,
+    authState.status,
+    enqueueSyncJob,
+  ]);
 
   // Must invoke googleAuth.requestSignIn() synchronously inside button click for iOS PWA
   const handleConnectDrive = useCallback(
@@ -229,6 +578,7 @@ export function useDriveSync({
       skipAutoSync?: boolean;
       onConnected?: () => Promise<void> | void;
     }) => {
+      bootAutoSyncTriggeredRef.current = true;
       void googleAuth
         .requestSignIn()
         .then(async (token) => {
@@ -266,11 +616,11 @@ export function useDriveSync({
       if (needsReconnectToDrive()) {
         handleConnectDrive({
           skipAutoSync: true,
-          onConnected: () => handleSyncProject(projectId),
+          onConnected: () => handleSyncProject(projectId, false, 'user'),
         });
         return;
       }
-      void handleSyncProject(projectId);
+      void handleSyncProject(projectId, false, 'user');
     },
     [handleConnectDrive, handleSyncProject],
   );
@@ -296,7 +646,7 @@ export function useDriveSync({
             driveRootFolderId: res.rootFolderId,
           });
         }
-        await reloadData();
+        await notifyDataChanged(projectId);
         await onAfterRescan?.();
 
         if (res.skippedReadOnly) {
@@ -345,10 +695,11 @@ export function useDriveSync({
         setSyncStatusMessage(msg);
         showToast(msg);
       } finally {
+        await notifyDataChanged(projectId);
         setIsSyncing(false);
       }
     },
-    [onUpdateSettings, reloadData, settingsRef, showToast],
+    [notifyDataChanged, onUpdateSettings, settingsRef, showToast],
   );
 
   const handleRescanOrReconnectBookDrive = useCallback(
@@ -435,7 +786,7 @@ export function useDriveSync({
           }
           onSetPendingJoinInvite(null);
           onClearJoinHash();
-          await reloadData();
+          await notifyDataChanged(imported.projectId);
           recordSyncDebugEvent('share', 'join_import_success', {
             projectId: imported.projectId,
             title: imported.title,
@@ -492,7 +843,7 @@ export function useDriveSync({
               { onProgress: (u) => setSyncStatusMessage(u.message) },
             );
             sharedExistingCount = shareRes.sharedProjects;
-            await reloadData();
+            await notifyDataChanged();
           } else if (
             options.shareExistingBooks === undefined &&
             unsharedPersonal.length > 0 &&
@@ -550,11 +901,11 @@ export function useDriveSync({
     [
       handleSharePersonalBooksToLibrary,
       handleSyncAll,
+      notifyDataChanged,
       onClearJoinHash,
       onPromptShareExistingBooks,
       onSetPendingJoinInvite,
       onUpdateSettings,
-      reloadData,
       settingsRef,
       showToast,
     ],
@@ -663,13 +1014,13 @@ export function useDriveSync({
         syncStatus: hasLinkedDrive ? 'pending_upload' : 'local_only',
         updatedAt: Date.now(),
       });
-      await reloadData();
+      await notifyDataChanged(projectId);
       showToast('Detached copy — you can now record and edit chapters');
       if (canAutoSync) {
-        void handleSyncProject(projectId, true);
+        void handleSyncProject(projectId, true, 'mutation');
       }
     },
-    [handleSyncProject, reloadData, showToast],
+    [handleSyncProject, notifyDataChanged, showToast],
   );
 
   const handleRemoveImportedBook = useCallback(
@@ -683,45 +1034,24 @@ export function useDriveSync({
       ) {
         await trashDriveFolder(project.driveFolderId).catch(() => {});
       }
-      await reloadData();
+      await notifyDataChanged();
       onAfterRemove?.();
       showToast('Removed imported copy from library');
     },
-    [reloadData, showToast],
+    [notifyDataChanged, showToast],
   );
 
   const handleSyncMergedBook = useCallback(
     async (primaryProjectId: string, silent = true) => {
       if (!canAutoSyncDrive()) return;
-      const activeSettings = settingsRef.current;
-      setIsSyncing(true);
-      setSyncStatusMessage('Syncing merged book to Google Drive…');
-      try {
-        const res = await syncMergedBookWithDrive(
-          primaryProjectId,
-          activeSettings,
-          (u) => setSyncStatusMessage(u.message),
-        );
-        if (res.rootFolderId !== activeSettings.driveRootFolderId) {
-          onUpdateSettings({
-            ...activeSettings,
-            driveRootFolderId: res.rootFolderId,
-          });
-        }
-        await reloadData();
-        if (!silent) {
-          showToast('Merged book synced to Google Drive');
-        }
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Could not sync merged book';
-        setSyncStatusMessage(msg);
-        if (!silent) showToast(msg);
-      } finally {
-        setIsSyncing(false);
-      }
+      await enqueueSyncJob({
+        kind: 'merged',
+        projectId: primaryProjectId,
+        silent,
+        source: silent ? 'mutation' : 'user',
+      });
     },
-    [onUpdateSettings, reloadData, settingsRef, showToast],
+    [enqueueSyncJob],
   );
 
   return {

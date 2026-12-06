@@ -127,6 +127,7 @@ describe('Journey-to-Test Impact Router (scripts/testImpactMap.mjs)', () => {
     const drive = planAffectedTests(['src/drive/syncService.ts']);
     expect(drive.matchedJourneys).toEqual(['drive-sync-sharing']);
     expect(drive.formalZ3Tests).toEqual([
+      'src/formal/__tests__/syncCoordinator.z3.formal.test.ts',
       'src/formal/__tests__/syncMerge.z3.formal.test.ts',
     ]);
     expect(drive.e2eSpecs).toEqual([

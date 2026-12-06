@@ -411,6 +411,46 @@ export async function clearSyncedAudioCache(): Promise<number> {
   return cleared;
 }
 
+/**
+ * Recovers any projects or recordings left stranded in `syncStatus: 'uploading'`
+ * when a previous mobile browser/PWA session was suspended or killed mid-upload
+ * (ADR-05 Invariant #10). Must only be called when no upload is currently in flight.
+ */
+export async function recoverInterruptedUploads(): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(['projects', 'recordings'], 'readwrite');
+  const [projects, recordings] = await Promise.all([
+    tx.objectStore('projects').getAll(),
+    tx.objectStore('recordings').getAll(),
+  ]);
+  let recovered = 0;
+
+  for (const project of projects) {
+    if (project.syncStatus === 'uploading') {
+      await tx.objectStore('projects').put({
+        ...project,
+        syncStatus: 'pending_upload',
+        syncError: undefined,
+      });
+      recovered += 1;
+    }
+  }
+
+  for (const rec of recordings) {
+    if (rec.syncStatus === 'uploading') {
+      await tx.objectStore('recordings').put({
+        ...rec,
+        syncStatus: 'pending_upload',
+        syncError: undefined,
+      });
+      recovered += 1;
+    }
+  }
+
+  await tx.done;
+  return recovered;
+}
+
 // ============================================================================
 // Playback Progress (Continue Listening)
 // ============================================================================

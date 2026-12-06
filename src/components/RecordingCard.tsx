@@ -31,6 +31,7 @@ interface RecordingCardProps {
   isLoading: boolean;
   isCompleted: boolean;
   canSyncDrive: boolean;
+  isSyncing?: boolean;
   isReadOnly?: boolean;
   onPlay: () => void;
   onRename: (newName: string) => Promise<void>;
@@ -53,6 +54,7 @@ export const RecordingCard: React.FC<RecordingCardProps> = ({
   isLoading,
   isCompleted,
   canSyncDrive,
+  isSyncing = true,
   isReadOnly = false,
   onPlay,
   onRename,
@@ -111,12 +113,19 @@ export const RecordingCard: React.FC<RecordingCardProps> = ({
           </span>
         );
       case 'uploading':
-        return (
+        return isSyncing ? (
           <span
             className="rec-card__sync-icon rec-card__sync-icon--pending"
             title="Uploading to Google Drive"
           >
             <Loader2 size={15} className="spin" />
+          </span>
+        ) : (
+          <span
+            className="rec-card__sync-icon rec-card__sync-icon--pending"
+            title="Waiting to sync to Google Drive"
+          >
+            <CloudUpload size={15} />
           </span>
         );
       case 'pending_upload':

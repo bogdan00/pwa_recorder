@@ -23,6 +23,7 @@ import {
   putProject,
   putProjectCover,
   putRecording,
+  recoverInterruptedUploads,
   reorderProjectRecordings,
   replaceDraftSnapshot,
   resetDbConnectionForTests,
@@ -231,5 +232,56 @@ describe('IndexedDB offline repository', () => {
     expect((await getLocalMastersSummary()).count).toBe(0);
     expect((await getRecording('r-m2'))?.hasLocalMaster).toBe(false);
     expect((await getRecordingBlob('r-m2'))?.size).toBe(12);
+  });
+
+  it('recovers interrupted uploading projects and recordings back to pending_upload without touching other statuses', async () => {
+    const uploadingBook: BookProject = {
+      ...makeProject('b-up', 'Interrupted Book', 3000),
+      syncStatus: 'uploading',
+    };
+    const syncedBook: BookProject = {
+      ...makeProject('b-sync', 'Synced Book', 3000),
+      syncStatus: 'synced',
+      driveFolderId: 'drv-folder-1',
+    };
+    await putProject(uploadingBook);
+    await putProject(syncedBook);
+
+    const uploadingRec: Recording = {
+      ...makeRecording('r-up', 'b-up', 0, 'Interrupted Ch'),
+      syncStatus: 'uploading',
+    };
+    const syncedRec: Recording = {
+      ...makeRecording('r-sync', 'b-sync', 0, 'Synced Ch'),
+      syncStatus: 'synced',
+      driveFileId: 'drv-file-1',
+    };
+    const cloudRec: Recording = {
+      ...makeRecording('r-cloud', 'b-sync', 1, 'Cloud Ch'),
+      syncStatus: 'cloud_only',
+      driveFileId: 'drv-file-2',
+    };
+    const errorRec: Recording = {
+      ...makeRecording('r-err', 'b-up', 1, 'Error Ch'),
+      syncStatus: 'error',
+    };
+
+    await putRecording(uploadingRec, new Blob(['bytes-up'], { type: 'audio/mp4' }));
+    await putRecording(syncedRec, new Blob(['bytes-sync'], { type: 'audio/mp4' }));
+    await putRecording(cloudRec);
+    await putRecording(errorRec, new Blob(['bytes-err'], { type: 'audio/mp4' }));
+
+    const recovered = await recoverInterruptedUploads();
+    expect(recovered).toBe(2);
+
+    expect((await getProject('b-up'))?.syncStatus).toBe('pending_upload');
+    expect((await getProject('b-sync'))?.syncStatus).toBe('synced');
+    expect((await getRecording('r-up'))?.syncStatus).toBe('pending_upload');
+    expect((await getRecording('r-sync'))?.syncStatus).toBe('synced');
+    expect((await getRecording('r-cloud'))?.syncStatus).toBe('cloud_only');
+    expect((await getRecording('r-err'))?.syncStatus).toBe('error');
+
+    // Second call is idempotent
+    expect(await recoverInterruptedUploads()).toBe(0);
   });
 });
