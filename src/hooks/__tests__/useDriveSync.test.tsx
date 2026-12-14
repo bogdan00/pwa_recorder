@@ -5,7 +5,12 @@ import { getDefaultSettings } from '../../storage/settings';
 import type { AppSettings } from '../../types/models';
 import { googleAuth, type GoogleAuthState } from '../../drive/googleAuth';
 import * as syncService from '../../drive/syncService';
-import { useDriveSync, type SyncRouteView } from '../useDriveSync';
+import {
+  OPEN_BOOK_IDLE_PAUSE_MS,
+  OPEN_BOOK_POLL_INTERVAL_MS,
+  useDriveSync,
+  type SyncRouteView,
+} from '../useDriveSync';
 
 type HookApi = ReturnType<typeof useDriveSync>;
 
@@ -397,5 +402,122 @@ describe('useDriveSync coordinator, live updates & Studio non-interference', () 
 
     expect(peakDriveOps).toBe(1);
     expect(events).toEqual(['sync_start', 'sync_end', 'rescan_start', 'rescan_end']);
+  });
+
+  it('quiesces open-book polling when hidden or foreground-idle and defers hidden online syncs until foreground resume', async () => {
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: state,
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    const reloadData = vi.fn().mockResolvedValue(undefined);
+    const onChaptersChanged = vi.fn().mockResolvedValue(undefined);
+    const onProjectRedirected = vi.fn();
+    const showToast = vi.fn();
+
+    const syncSingleSpy = vi
+      .spyOn(syncService, 'syncSingleProjectWithDrive')
+      .mockResolvedValue({
+        rootFolderId: 'root-1',
+        pushedRecordings: 0,
+        pulledUpdates: false,
+        pulledChapters: 0,
+      });
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-14T10:00:00.000Z'));
+
+    try {
+      setVisibility('visible');
+
+      render(
+        React.createElement(Harness, {
+          activeRouteView: 'book',
+          activeBookId: 'book-idle-poll',
+          reloadData,
+          onChaptersChanged,
+          onProjectRedirected,
+          showToast,
+          onReady: () => {},
+        }),
+      );
+
+      // Flush initial boot auto-sync on book mount
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(1);
+      syncSingleSpy.mockClear();
+
+      // 1. While visible and recently active, 45s poll ticks trigger silent project pulls
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(OPEN_BOOK_POLL_INTERVAL_MS);
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(1);
+      syncSingleSpy.mockClear();
+
+      // 2. Backgrounding (hidden) stops polling immediately and defers `online` events
+      act(() => {
+        setVisibility('hidden');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+        window.dispatchEvent(new Event('online'));
+        await Promise.resolve();
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(0);
+
+      // 3. Returning to foreground flushes the deferred online sync immediately
+      await act(async () => {
+        setVisibility('visible');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(1);
+      syncSingleSpy.mockClear();
+
+      // 4. Sustained foreground inactivity beyond OPEN_BOOK_IDLE_PAUSE_MS stops polling cleanly
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(OPEN_BOOK_IDLE_PAUSE_MS + OPEN_BOOK_POLL_INTERVAL_MS);
+      });
+      const callsBeforeIdleSilence = syncSingleSpy.mock.calls.length;
+      expect(callsBeforeIdleSilence).toBeGreaterThan(0);
+
+      // Advancing another 10 minutes with no interaction must trigger ZERO further polls
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(callsBeforeIdleSilence);
+
+      // 5. Next user interaction (`pointerdown`) resumes polling and triggers a fresh sync
+      syncSingleSpy.mockClear();
+      await act(async () => {
+        window.dispatchEvent(new Event('pointerdown'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(1);
+
+      // And subsequent 45s poll ticks run again now that user is active
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(OPEN_BOOK_POLL_INTERVAL_MS);
+      });
+      expect(syncSingleSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+      }
+    }
   });
 });

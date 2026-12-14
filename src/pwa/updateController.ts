@@ -243,6 +243,12 @@ export class PwaUpdateController {
   };
 
   private handleOnline = (): void => {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden'
+    ) {
+      return;
+    }
     this.triggerSilentAutoCheck();
   };
 

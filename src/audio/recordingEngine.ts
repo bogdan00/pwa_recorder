@@ -195,6 +195,7 @@ export class RecordingEngine {
     (playheadMs: number, durationMs: number) => void
   >();
   private visibilityHandler: (() => void) | null = null;
+  private idleVisibilityHandler: (() => void) | null = null;
 
   constructor(projectId: string, projectTitle = 'StoryTape') {
     this.projectId = projectId;
@@ -209,6 +210,19 @@ export class RecordingEngine {
         }
       },
     });
+    if (typeof document !== 'undefined') {
+      this.idleVisibilityHandler = () => {
+        if (document.visibilityState !== 'hidden') return;
+        if (this.phase === 'recording') return;
+        this.stopChimePreview();
+        if (this.phase === 'playing') {
+          this.pausePreview();
+        } else {
+          void this.suspendAudioContextIfIdle();
+        }
+      };
+      document.addEventListener('visibilitychange', this.idleVisibilityHandler);
+    }
   }
 
   subscribe(listener: (snap: StudioSnapshot) => void): () => void {
@@ -420,6 +434,7 @@ export class RecordingEngine {
     }
 
     if (!this.timeline) {
+      await this.suspendAudioContextIfIdle();
       return { trimmedMs: 0, newDurationMs: 0 };
     }
 
@@ -427,6 +442,7 @@ export class RecordingEngine {
     const res = this.timeline.truncateAtFrame(targetFrame);
     this.playheadMs = res.newDurationMs;
     this.phase = res.newDurationMs > 0 ? 'paused' : 'idle';
+    await this.suspendAudioContextIfIdle();
     await this.syncFullDraftToDb();
     this.emit();
     return res;
@@ -446,6 +462,7 @@ export class RecordingEngine {
       const restoredDurationMs = this.timeline.getDurationMs();
       this.playheadMs = restoredDurationMs;
       this.phase = restoredDurationMs > 0 ? 'paused' : 'idle';
+      await this.suspendAudioContextIfIdle();
       await this.syncFullDraftToDb();
       this.emit();
     }
@@ -488,6 +505,7 @@ export class RecordingEngine {
     const ctx = await this.ensureAudioContext(this.timeline?.sampleRate);
     // Re-check after async resume in case recording/discard/dispose started mid-await
     if (myEpoch !== this.captureEpoch || (this.phase as StudioPhase) === 'recording') {
+      void this.suspendAudioContextIfIdle();
       return false;
     }
     const samples = synthesizePageTurnChime(ctx.sampleRate);
@@ -501,6 +519,7 @@ export class RecordingEngine {
     source.onended = () => {
       if (this.chimePreviewSource === source) {
         this.chimePreviewSource = null;
+        void this.suspendAudioContextIfIdle();
       }
     };
     source.start(0);
@@ -535,6 +554,7 @@ export class RecordingEngine {
     this.playheadMs = this.timeline?.getDurationMs() ?? 0;
     this.emit();
 
+    await this.suspendAudioContextIfIdle();
     await this.flushPendingDraftToDb();
     await this.releaseWakeLock();
   }
@@ -609,6 +629,7 @@ export class RecordingEngine {
       }
       this.playheadMs = this.timeline?.getDurationMs() ?? 0;
       this.phase = 'paused';
+      void this.suspendAudioContextIfIdle();
       this.emit();
     };
 
@@ -635,6 +656,7 @@ export class RecordingEngine {
     this.syncPreviewPlayhead();
     this.stopPreviewPlayback();
     this.phase = 'paused';
+    void this.suspendAudioContextIfIdle();
     this.emit();
   }
 
@@ -729,6 +751,7 @@ export class RecordingEngine {
     const oldDraftId = this.draftId;
     const deviceLabel = this.activeDeviceLabel;
     this.resetInternalState();
+    await this.suspendAudioContextIfIdle();
 
     if (oldDraftId) {
       await this.enqueueDraftPersist(() =>
@@ -748,6 +771,7 @@ export class RecordingEngine {
 
     const oldDraftId = this.draftId;
     this.resetInternalState();
+    await this.suspendAudioContextIfIdle();
     this.emit();
 
     if (oldDraftId) {
@@ -759,6 +783,10 @@ export class RecordingEngine {
 
   async dispose(): Promise<void> {
     this.captureEpoch += 1;
+    if (this.idleVisibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.idleVisibilityHandler);
+      this.idleVisibilityHandler = null;
+    }
     this.stopChimePreview();
     this.activeChimes = [];
     this.stopPreviewPlayback();
@@ -954,6 +982,25 @@ export class RecordingEngine {
     return ctx;
   }
 
+  /**
+   * Suspends the Web Audio AudioContext whenever Studio is neither actively
+   * recording, preview-playing, nor ringing a page-turn chime preview so iOS
+   * WebKit releases CoreAudio immediately when paused, idle, or backgrounded.
+   */
+  private async suspendAudioContextIfIdle(): Promise<void> {
+    if (
+      this.phase === 'recording' ||
+      this.phase === 'playing' ||
+      this.chimePreviewSource !== null
+    ) {
+      return;
+    }
+    const ctx = this.audioCtx;
+    if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
+      await ctx.suspend().catch(() => {});
+    }
+  }
+
   private attemptCaptureResume(): void {
     if (this.phase !== 'recording') return;
     if (this.backgroundKeepaliveEnabled) {
@@ -1138,6 +1185,7 @@ export class RecordingEngine {
       );
     } catch (err) {
       this.bgKeepalive.stop();
+      void this.suspendAudioContextIfIdle();
       throw err;
     }
 
@@ -1145,6 +1193,7 @@ export class RecordingEngine {
     if (myEpoch !== this.captureEpoch) {
       this.bgKeepalive.stop();
       acquired.stream.getTracks().forEach((t) => t.stop());
+      void this.suspendAudioContextIfIdle();
       return {
         usedFallbackDevice: acquired.usedFallback,
         fallbackReason: acquired.fallbackReason,
@@ -1639,13 +1688,23 @@ export class RecordingEngine {
   private async requestWakeLock(): Promise<void> {
     if (
       !this.keepScreenAwake ||
+      this.phase !== 'recording' ||
       typeof navigator === 'undefined' ||
       !('wakeLock' in navigator)
     ) {
       return;
     }
     try {
-      this.wakeLock = await navigator.wakeLock.request('screen');
+      const sentinel = await navigator.wakeLock.request('screen');
+      // If recording paused/stopped while wakeLock.request() was awaiting, release immediately
+      if ((this.phase as StudioPhase) !== 'recording' || !this.keepScreenAwake) {
+        await sentinel.release().catch(() => {});
+        return;
+      }
+      if (this.wakeLock && this.wakeLock !== sentinel) {
+        await this.wakeLock.release().catch(() => {});
+      }
+      this.wakeLock = sentinel;
       if (!this.visibilityHandler && typeof document !== 'undefined') {
         this.visibilityHandler = () => {
           if (document.visibilityState === 'visible' && this.phase === 'recording') {

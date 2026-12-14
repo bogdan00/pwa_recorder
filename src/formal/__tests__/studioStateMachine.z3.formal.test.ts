@@ -258,4 +258,25 @@ describe('Tier 2 Z3 SMT Proofs: Recording Studio Unbounded Inductive Safety (Com
 
     expect(await solver.check()).toBe('sat');
   });
+
+  it('meta-proof (non-vacuity): Z3 refutes a buggy pause that forgets to suspend the Web Audio output AudioContext', async () => {
+    const buggyPauseIr: StudioTransitionIr = {
+      ...STUDIO_TRANSITIONS_IR.pause,
+      name: 'buggy_pause_leaked_ctx',
+      next: {
+        ...STUDIO_TRANSITIONS_IR.pause.next,
+        outputCtxRunning: undefined, // Bug: leaves Web Audio AudioContext running while paused!
+      },
+    };
+
+    const solver = new z3.Solver();
+    const prev = makeZ3StudioState(z3, 'pause_prev');
+    const next = makeZ3StudioState(z3, 'pause_next');
+
+    solver.add(compileStudioInvariant(z3, prev));
+    solver.add(compileStudioTransition(z3, buggyPauseIr, prev, next));
+    solver.add(z3.Not(compileStudioInvariant(z3, next)));
+
+    expect(await solver.check()).toBe('sat');
+  });
 });

@@ -761,4 +761,207 @@ describe('RecordingEngine.trimToPlayhead', () => {
       });
     }
   });
+
+  it('suspends AudioContext on pause, preview pause/end, discard, and visibilitychange->hidden (while preserving active recording) and releases late WakeLock sentinels', async () => {
+    let createdCtx: {
+      state: AudioContextState;
+      resume: ReturnType<typeof vi.fn>;
+      suspend: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+    } | null = null;
+    const createdSources: Array<{
+      onended: (() => void) | null;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class MockAudioContext {
+      sampleRate = 16000;
+      state: AudioContextState = 'running';
+      currentTime = 0;
+      destination = { kind: 'destination' };
+      resume = vi.fn(async () => {
+        this.state = 'running';
+      });
+      suspend = vi.fn(async () => {
+        this.state = 'suspended';
+      });
+      close = vi.fn(async () => {
+        this.state = 'closed';
+      });
+      constructor() {
+        createdCtx = this;
+      }
+      createBuffer = vi.fn((channels: number, length: number, sampleRate: number) => ({
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        copyToChannel: vi.fn(),
+      }));
+      createBufferSource = vi.fn(() => {
+        const src = {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      });
+    }
+
+    let resolveWakeLock!: (sentinel: WakeLockSentinel) => void;
+    const lateSentinelRelease = vi.fn().mockResolvedValue(undefined);
+    const wakeLockRequest = vi.fn(
+      () =>
+        new Promise<WakeLockSentinel>((resolve) => {
+          resolveWakeLock = resolve;
+        }),
+    );
+
+    const originalMediaDevices = navigator.mediaDevices;
+    const originalWakeLock = (navigator as unknown as { wakeLock?: unknown }).wakeLock;
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+    const fakeTrack = {
+      kind: 'audio',
+      label: 'Test Mic',
+      readyState: 'live',
+      stop: vi.fn(),
+      getSettings: () => ({ deviceId: 'default', sampleRate: 16000, channelCount: 1 }),
+    };
+
+    class MockMSTP {
+      readable = new ReadableStream({});
+      discardedFrames = 0;
+    }
+
+    vi.stubGlobal('AudioContext', MockAudioContext);
+    vi.stubGlobal('MediaStreamTrackProcessor', MockMSTP);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({
+          getTracks: () => [fakeTrack],
+          getAudioTracks: () => [fakeTrack],
+        }),
+      },
+    });
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: wakeLockRequest },
+    });
+
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: state,
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    try {
+      const engine = new RecordingEngine('book-idle-suspend');
+      const timeline = new PcmTimeline(16000, 1);
+      timeline.appendFrames(new Float32Array(32000).fill(0.25), []);
+
+      const internals = engine as unknown as {
+        draftId: string;
+        timeline: PcmTimeline;
+        phase: string;
+        playheadMs: number;
+      };
+      internals.draftId = 'draft-idle-suspend';
+      internals.timeline = timeline;
+      internals.phase = 'paused';
+      internals.playheadMs = 0;
+
+      // 1. Preview playback runs AudioContext; pausePreview() suspends it immediately
+      await engine.playPreviewFromPlayhead();
+      expect(createdCtx!.state).toBe('running');
+      expect(engine.getCaptureBackendDiagnostics().outputCtxRunning).toBe(true);
+
+      engine.pausePreview();
+      await vi.waitFor(() => expect(createdCtx!.state).toBe('suspended'));
+      expect(engine.getCaptureBackendDiagnostics().outputCtxRunning).toBe(false);
+
+      // 2. Preview natural end suspends AudioContext
+      await engine.playPreviewFromPlayhead();
+      expect(createdCtx!.state).toBe('running');
+      createdSources.at(-1)!.onended?.();
+      await vi.waitFor(() => expect(createdCtx!.state).toBe('suspended'));
+      expect(engine.getSnapshot().phase).toBe('paused');
+
+      // 3. Backgrounding (visibilityState -> hidden) pauses preview playback and suspends AudioContext
+      await engine.playPreviewFromPlayhead();
+      expect(engine.getSnapshot().phase).toBe('playing');
+      expect(createdCtx!.state).toBe('running');
+      setVisibility('hidden');
+      expect(engine.getSnapshot().phase).toBe('paused');
+      await vi.waitFor(() => expect(createdCtx!.state).toBe('suspended'));
+
+      // Restore visible before recording test
+      setVisibility('visible');
+
+      // 4. Late-resolving WakeLock sentinel after pause() must be released immediately
+      const startPromise = engine.startOrResumeFromEnd(
+        { deviceId: 'default', deviceLabel: 'Default Mic' },
+        { ...DEFAULT_AUDIO_QUALITY, sampleRate: 16000 },
+        true,
+      );
+      await vi.waitFor(() => expect(wakeLockRequest).toHaveBeenCalledTimes(1));
+      expect(engine.getSnapshot().phase).toBe('recording');
+
+      // Backgrounding while actively recording MUST NOT pause recording
+      setVisibility('hidden');
+      expect(engine.getSnapshot().phase).toBe('recording');
+      setVisibility('visible');
+
+      // Pause while wakeLock.request('screen') is still awaiting
+      await engine.pause();
+      expect(engine.getSnapshot().phase).toBe('paused');
+
+      // Resolve the WakeLock request AFTER pause() has already completed -> must release immediately
+      resolveWakeLock({
+        released: false,
+        type: 'screen',
+        release: lateSentinelRelease,
+        onrelease: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      } as unknown as WakeLockSentinel);
+      await startPromise;
+      await vi.waitFor(() => expect(lateSentinelRelease).toHaveBeenCalledTimes(1));
+
+      // 5. discard() keeps AudioContext suspended
+      await engine.discard();
+      expect(engine.getSnapshot().phase).toBe('idle');
+      expect(engine.getCaptureBackendDiagnostics().outputCtxRunning).toBe(false);
+
+      await engine.dispose();
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+      }
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+      if (originalWakeLock === undefined) {
+        delete (navigator as unknown as { wakeLock?: unknown }).wakeLock;
+      } else {
+        Object.defineProperty(navigator, 'wakeLock', {
+          configurable: true,
+          value: originalWakeLock,
+        });
+      }
+    }
+  });
 });

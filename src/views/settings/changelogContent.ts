@@ -32,6 +32,28 @@ export const CHANGELOG_CATEGORY_LABELS: Readonly<
  */
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
   {
+    id: '2026-12-14',
+    date: '2026-12-14',
+    displayDate: 'Dec 14, 2026',
+    title: 'Smart Idle Sleep for iPhone Battery & Screen Time',
+    summary:
+      'StoryTape now releases audio sessions, lock-screen media controls, and background timers automatically whenever playback or recording is paused or idle.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Audiobook playback now cleanly releases iOS audio and lock-screen media sessions when paused in the background, left paused for 2 minutes, finished, or stopped by the sleep timer—preventing lingering background activity while keeping your exact resume position.',
+      },
+      {
+        category: 'improved',
+        text: 'Recording Studio and Quality Lab now suspend audio hardware immediately whenever paused, stopped, or moved to the background while not recording.',
+      },
+      {
+        category: 'improved',
+        text: 'Background Google Drive checks, sign-in token refreshes, and update checks now pause automatically while the app is hidden or idle and resume smoothly the moment you return.',
+      },
+    ],
+  },
+  {
     id: '2026-12-06',
     date: '2026-12-06',
     displayDate: 'Dec 6, 2026',

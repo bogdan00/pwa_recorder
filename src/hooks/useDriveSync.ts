@@ -38,7 +38,9 @@ export type SyncRouteView = 'library' | 'book' | 'record' | 'compare' | 'mic-com
 
 const FULL_AUTO_SYNC_COOLDOWN_MS = 20_000;
 const BOOK_AUTO_SYNC_COOLDOWN_MS = 15_000;
-const OPEN_BOOK_POLL_INTERVAL_MS = 45_000;
+export const OPEN_BOOK_POLL_INTERVAL_MS = 45_000;
+/** Pause periodic open-book Drive polling after 3 minutes of no user interaction. */
+export const OPEN_BOOK_IDLE_PAUSE_MS = 3 * 60 * 1000;
 
 export interface UseDriveSyncOptions {
   settingsRef: React.MutableRefObject<AppSettings>;
@@ -528,6 +530,8 @@ export function useDriveSync({
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
+    let pendingOnlineSync = false;
+
     const triggerBackgroundSync = (bypassCooldown: boolean) => {
       if (activeRouteViewRef.current === 'record') return;
       if (!canAutoSyncDrive()) return;
@@ -566,10 +570,18 @@ export function useDriveSync({
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        triggerBackgroundSync(false);
+        const shouldBypass = pendingOnlineSync;
+        pendingOnlineSync = false;
+        triggerBackgroundSync(shouldBypass);
       }
     };
     const onOnline = () => {
+      // Never wake a hidden PWA for background Drive sync; flush on next foreground return.
+      if (document.visibilityState === 'hidden') {
+        pendingOnlineSync = true;
+        return;
+      }
+      pendingOnlineSync = false;
       triggerBackgroundSync(true);
     };
 
@@ -591,25 +603,97 @@ export function useDriveSync({
     ) {
       return;
     }
-    const timer = window.setInterval(() => {
-      if (
-        document.visibilityState !== 'visible' ||
-        activeRouteViewRef.current !== 'book' ||
-        !canAutoSyncDrive()
-      ) {
-        return;
-      }
-      const bookId = activeBookIdRef.current;
-      if (!bookId) return;
-      void enqueueSyncJob({
-        kind: 'project',
-        projectId: bookId,
-        silent: true,
-        source: 'auto',
-      });
-    }, OPEN_BOOK_POLL_INTERVAL_MS);
 
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    let lastActivityAt = Date.now();
+    let pausedForIdle = false;
+
+    const stopPoll = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPoll = () => {
+      if (timer !== null || document.visibilityState !== 'visible') return;
+      timer = window.setInterval(() => {
+        if (
+          document.visibilityState !== 'visible' ||
+          activeRouteViewRef.current !== 'book' ||
+          !canAutoSyncDrive()
+        ) {
+          stopPoll();
+          return;
+        }
+        if (Date.now() - lastActivityAt >= OPEN_BOOK_IDLE_PAUSE_MS) {
+          pausedForIdle = true;
+          stopPoll();
+          return;
+        }
+        const bookId = activeBookIdRef.current;
+        if (!bookId) return;
+        void enqueueSyncJob({
+          kind: 'project',
+          projectId: bookId,
+          silent: true,
+          source: 'auto',
+        });
+      }, OPEN_BOOK_POLL_INTERVAL_MS);
+    };
+
+    const onUserActivity = () => {
+      const now = Date.now();
+      lastActivityAt = now;
+      if (pausedForIdle && document.visibilityState === 'visible') {
+        pausedForIdle = false;
+        startPoll();
+        const bookId = activeBookIdRef.current;
+        if (bookId && activeRouteViewRef.current === 'book' && canAutoSyncDrive()) {
+          const lastSynced = Math.max(
+            lastFullSyncAtRef.current,
+            lastBookSyncAtRef.current.get(bookId) ?? 0,
+          );
+          if (now - lastSynced >= BOOK_AUTO_SYNC_COOLDOWN_MS) {
+            void enqueueSyncJob({
+              kind: 'project',
+              projectId: bookId,
+              silent: true,
+              source: 'auto',
+            });
+          }
+        }
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopPoll();
+      } else if (document.visibilityState === 'visible') {
+        lastActivityAt = Date.now();
+        pausedForIdle = false;
+        startPoll();
+      }
+    };
+
+    if (document.visibilityState === 'visible') {
+      startPoll();
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pointerdown', onUserActivity, { passive: true });
+    window.addEventListener('keydown', onUserActivity, { passive: true });
+    window.addEventListener('touchstart', onUserActivity, { passive: true });
+    window.addEventListener('scroll', onUserActivity, { passive: true });
+
+    return () => {
+      stopPoll();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pointerdown', onUserActivity);
+      window.removeEventListener('keydown', onUserActivity);
+      window.removeEventListener('touchstart', onUserActivity);
+      window.removeEventListener('scroll', onUserActivity);
+    };
   }, [
     activeBookId,
     activeRouteView,

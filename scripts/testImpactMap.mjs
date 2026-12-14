@@ -309,7 +309,10 @@ export const JOURNEY_IMPACT_RULES = [
       'src/formal/specs/storageAndShareSpec.ts',
       'e2e/cuj-05-audiobook-player.spec.ts',
     ],
-    unitTests: ['src/formal/__tests__/storageAndShare.proof.test.ts'],
+    unitTests: [
+      'src/player/__tests__/PlayerContext.test.tsx',
+      'src/formal/__tests__/storageAndShare.proof.test.ts',
+    ],
     formalZ3Tests: [],
     e2eSpecs: ['e2e/cuj-05-audiobook-player.spec.ts'],
     runAiEvalFast: false,

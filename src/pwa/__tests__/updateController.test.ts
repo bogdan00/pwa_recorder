@@ -234,8 +234,22 @@ describe('PwaUpdateController', () => {
     await Promise.resolve();
     expect(reg.update).toHaveBeenCalledTimes(1);
 
-    // Back online after cooldown runs check
+    // Hidden online event must NOT wake the PWA for a service worker update check
+    nowMs += 120_000;
     online = true;
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    });
+    window.dispatchEvent(new Event('online'));
+    await Promise.resolve();
+    expect(reg.update).toHaveBeenCalledTimes(1);
+
+    // Back visible & online after cooldown runs check
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
     window.dispatchEvent(new Event('online'));
     await vi.waitFor(() => expect(reg.update).toHaveBeenCalledTimes(2));
 

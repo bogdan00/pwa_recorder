@@ -173,7 +173,14 @@ export class GoogleAuthManager {
   };
 
   private readonly handleVisibilityChange = () => {
-    if (typeof document === 'undefined' || document.visibilityState !== 'visible') {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    if (document.visibilityState === 'hidden') {
+      this.clearExpiryTimer();
+      return;
+    }
+    if (document.visibilityState !== 'visible') {
       return;
     }
     const prevStatus = this.state.status;
@@ -183,10 +190,15 @@ export class GoogleAuthManager {
     }
     if (this.canRefreshSilently() && (!this.hasValidToken() || this.shouldProactivelyRefresh())) {
       void this.refreshAccessTokenSilently();
+    } else if (next.status === 'connected') {
+      this.scheduleRefreshOrExpiryCheck();
     }
   };
 
   private readonly handleOnline = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
     if (this.canRefreshSilently() && (!this.hasValidToken() || this.shouldProactivelyRefresh())) {
       void this.refreshAccessTokenSilently();
     }
@@ -803,6 +815,11 @@ export class GoogleAuthManager {
     ) {
       return;
     }
+    // Never keep recurring background timers alive while hidden; handleVisibilityChange
+    // refreshes/reschedules immediately when the user returns to the PWA.
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
 
     const remainingMs = this.state.expiresAt - Date.now();
     if (this.canRefreshSilently()) {
@@ -817,6 +834,9 @@ export class GoogleAuthManager {
       }
       this.expiryTimer = window.setTimeout(() => {
         this.expiryTimer = null;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
         void this.refreshAccessTokenSilently();
       }, delayMs);
       return;

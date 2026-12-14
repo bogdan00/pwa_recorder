@@ -44,6 +44,10 @@ function installMockAudioContext(opts?: {
       this.state = 'running';
       return Promise.resolve();
     });
+    suspend = vi.fn(() => {
+      this.state = 'suspended';
+      return Promise.resolve();
+    });
     close = vi.fn().mockResolvedValue(undefined);
 
     constructor() {
@@ -215,5 +219,55 @@ describe('AbComparePlayer', () => {
     expect(player.getIsPlaying()).toBe(true);
 
     player.dispose();
+  });
+
+  it('suspends AudioContext on loadBuffers, pause, stop, and visibilitychange->hidden so idle audio sessions never linger', async () => {
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const { getCtx } = installMockAudioContext();
+    const player = new AbComparePlayer();
+
+    try {
+      // 1. Loading buffers creates AudioContext and immediately suspends it until user taps Play
+      player.loadBuffers(makeTestPcm(10), makeTestPcm(10));
+      expect(getCtx().suspend).toHaveBeenCalledTimes(1);
+      expect(getCtx().state).toBe('suspended');
+
+      // 2. Playing resumes AudioContext; pausing suspends it again
+      await player.play('master');
+      expect(getCtx().state).toBe('running');
+      player.pause();
+      expect(getCtx().suspend).toHaveBeenCalledTimes(2);
+      expect(getCtx().state).toBe('suspended');
+
+      // 3. Stopping after playing suspends AudioContext
+      await player.play('candidate');
+      expect(getCtx().state).toBe('running');
+      player.stop();
+      expect(getCtx().suspend).toHaveBeenCalledTimes(3);
+      expect(getCtx().state).toBe('suspended');
+
+      // 4. Hiding the page pauses active A/B playback and suspends AudioContext
+      await player.play('master');
+      expect(player.getIsPlaying()).toBe(true);
+      expect(getCtx().state).toBe('running');
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(player.getIsPlaying()).toBe(false);
+      expect(getCtx().state).toBe('suspended');
+
+      player.dispose();
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+      }
+    }
   });
 });

@@ -37,3 +37,11 @@ A parent (or child at bedtime) listens to recorded audiobooks through a calm, mi
 5. **iOS / Cross-Browser Playback Resilience & Self-Healing**
    - Tap Play on a chapter whose stored/downloaded blob has a missing or generic `application/octet-stream` MIME type, a legacy double-wrapped AAC `esds` box (from iOS 26 WebKit Bug #302253), or a 32-bit IEEE Float WAV header rejected by `<audio>`.
    - **Expected:** `PlayerContext` normalizes the audio MIME type, transparently repairs any double-wrapped `esds` MP4 box (persisting the repaired blob locally so future plays are instant), falls back to in-memory 16-bit PCM WAV when `<audio>` rejects 32-bit Float WAV, and never surfaces a cryptic raw `The operation is not supported.` error when a playable recovery path exists (or displays an actionable format-compatibility explanation if the browser truly lacks container support, such as `.webm` on iOS Safari).
+
+6. **Idle & Background Resource Release (iOS Battery & Screen Activity Hygiene)**
+   - Pause playback and switch away / lock the screen (`visibilitychange` → `hidden`), let a paused player sit idle for 2 minutes, let a bedtime sleep timer expire, finish the final chapter, or close the player (`×`).
+   - **Expected:**
+     - Active playback continues uninterrupted when locking the screen (bedtime listening works as expected), and pausing from Lock Screen/headphones preserves a 2-minute resume grace window before quiescing.
+     - Once idle, ended, sleep-stopped, closed, or backgrounded while paused, StoryTape releases `navigator.audioSession` back to `'auto'`, sets `navigator.mediaSession.playbackState = 'none'`, clears lock-screen metadata/action handlers, detaches `<audio>` `src`, and revokes its blob URL.
+     - The loaded book, chapter, and exact saved timestamp remain visible in the mini-player / full-screen player sheet; tapping **Play** later transparently rehydrates the audio blob and resumes from the exact position.
+

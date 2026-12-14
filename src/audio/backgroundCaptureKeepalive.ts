@@ -55,6 +55,15 @@ export function setPlaybackAudioSession(): void {
 }
 
 /**
+ * Releases Safari/iOS AudioSession back to `'auto'` when playback is idle,
+ * paused in the background, finished, or closed so WebKit does not hold a
+ * background media session alive.
+ */
+export function resetAudioSessionToAuto(): void {
+  setNavigatorAudioSessionType('auto', false);
+}
+
+/**
  * Generates a tiny 4-second 8 kHz mono 16-bit PCM WAV containing a `-90 dBFS`
  * alternating 1-LSB Nyquist floor (`±1 / 32768`, zero DC offset).
  * Completely inaudible to humans and below iPhone speaker noise floor, while

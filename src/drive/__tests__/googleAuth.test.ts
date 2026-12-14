@@ -581,4 +581,83 @@ describe('GoogleAuthManager persistent PWA session & fast reconnect', () => {
     expect(recovered).toBe('tok-after-timeout-recovery');
     expect(mgr.getState().status).toBe('connected');
   });
+
+  it('quiesces proactive refresh timers and online refreshes while document is hidden, then refreshes cleanly on visible return', async () => {
+    const brokerUrl = 'https://auth-broker.hidden.test';
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: state,
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    window.localStorage.setItem(
+      GOOGLE_AUTH_STORAGE_KEY,
+      JSON.stringify({
+        accessToken: 'tok-fresh-before-hide',
+        expiresAt: Date.now() + 3600_000,
+        encryptedRefreshToken: 'v1.enc.hidden.1',
+        grantedScope: DRIVE_SCOPE,
+        userEmail: 'mom@example.com',
+        userName: 'Mom',
+        wasConnected: true,
+      }),
+    );
+
+    let refreshCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === `${brokerUrl}/auth/refresh`) {
+        refreshCount += 1;
+        return new Response(
+          JSON.stringify({
+            accessToken: `tok-after-visible-${refreshCount}`,
+            expiresIn: 3600,
+            encryptedRefreshToken: `v1.enc.hidden.${refreshCount + 1}`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    try {
+      setVisibility('visible');
+      const mgr = createManager();
+      mgr.configure('test-client-id', brokerUrl);
+      expect(mgr.getState().status).toBe('connected');
+
+      // Background the PWA: expiry/refresh timer must be cancelled immediately
+      setVisibility('hidden');
+
+      // Even after 2 hours + a background `online` event, ZERO broker fetches may fire while hidden
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+      window.dispatchEvent(new Event('online'));
+      await Promise.resolve();
+      expect(refreshCount).toBe(0);
+
+      // Returning to foreground immediately refreshes the now-expired token silently
+      setVisibility('visible');
+      await vi.waitFor(() => expect(mgr.getAccessToken()).toBe('tok-after-visible-1'));
+      expect(refreshCount).toBe(1);
+      expect(mgr.getState().status).toBe('connected');
+
+      // Once visible again with a fresh token, proactive foreground refresh timer is re-armed
+      await vi.advanceTimersByTimeAsync(56 * 60 * 1000);
+      expect(refreshCount).toBe(2);
+      expect(mgr.getAccessToken()).toBe('tok-after-visible-2');
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+      }
+    }
+  });
 });

@@ -6,6 +6,7 @@ const DEFAULT_AUDIO_DEVICE = { deviceId: 'default', deviceLabel: 'Default Mic' }
 import {
   BackgroundCaptureKeepalive,
   createInaudibleKeepaliveWavBlob,
+  resetAudioSessionToAuto,
   setPlaybackAudioSession,
 } from '../backgroundCaptureKeepalive';
 import { RecordingEngine } from '../recordingEngine';
@@ -95,6 +96,9 @@ describe('BackgroundCaptureKeepalive & iOS AudioSession helpers', () => {
 
     setPlaybackAudioSession();
     expect(currentType).toBe('playback');
+
+    resetAudioSessionToAuto();
+    expect(currentType).toBe('auto');
   });
 });
 

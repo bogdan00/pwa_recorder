@@ -18,7 +18,10 @@ import {
   putPlaybackProgress,
   putRecordingBlob,
 } from '../storage/db';
-import { setPlaybackAudioSession } from '../audio/backgroundCaptureKeepalive';
+import {
+  resetAudioSessionToAuto,
+  setPlaybackAudioSession,
+} from '../audio/backgroundCaptureKeepalive';
 import { downloadCloudRecording } from '../drive/syncService';
 import { useOptionalAppNavigation } from '../navigation/AppNavigationContext';
 import {
@@ -34,6 +37,48 @@ export type PlaybackSpeed = 0.75 | 1 | 1.15 | 1.25 | 1.5;
 export const PLAYBACK_SPEEDS: PlaybackSpeed[] = [0.75, 1, 1.15, 1.25, 1.5];
 
 export type SleepTimerMode = 'off' | '10m' | '15m' | '30m' | 'end_of_chapter';
+
+/**
+ * Grace period before a paused audiobook releases its iOS audioSession,
+ * Media Session lock-screen controls, and attached `<audio>` blob URL.
+ * Keeps rapid pause/resume (including from Lock Screen / AirPods) instant
+ * while preventing hours of lingering background media activity.
+ */
+export const PLAYER_IDLE_RELEASE_MS = 2 * 60 * 1000; // 2 minutes
+
+const MEDIA_SESSION_ACTIONS: readonly MediaSessionAction[] = [
+  'play',
+  'pause',
+  'seekbackward',
+  'seekforward',
+  'previoustrack',
+  'nexttrack',
+];
+
+function setMediaSessionPlaybackState(state: MediaSessionPlaybackState): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+    return;
+  }
+  try {
+    navigator.mediaSession.playbackState = state;
+  } catch {
+    // Ignore browser quirks
+  }
+}
+
+function clearMediaSessionHandlers(): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+    return;
+  }
+  const ms = navigator.mediaSession;
+  for (const action of MEDIA_SESSION_ACTIONS) {
+    try {
+      ms.setActionHandler(action, null);
+    } catch {
+      // Some browsers restrict specific action handlers
+    }
+  }
+}
 
 export interface PlayBookOptions {
   startRecordingId?: string;
@@ -111,9 +156,17 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
   const objectUrlRef = useRef<string | null>(null);
   const coverUrlRef = useRef<string | null>(null);
   const sleepIntervalRef = useRef<number | null>(null);
+  const idleReleaseTimerRef = useRef<number | null>(null);
   const lastSavedSecRef = useRef<number>(-10);
   const loadTokenRef = useRef<number>(0);
   const progressOpSeqRef = useRef<Map<string, number>>(new Map());
+  const isPlayingRef = useRef<boolean>(false);
+  const isAutoPlayLoadingRef = useRef<boolean>(false);
+  const isHibernatedRef = useRef<boolean>(false);
+  const isReleasingRef = useRef<boolean>(false);
+  const mediaSessionActiveRef = useRef<boolean>(false);
+  const currentTimeRef = useRef<number>(0);
+  const durationRef = useRef<number>(0);
   const onProgressUpdatedRef = useRef(onProgressUpdated);
   onProgressUpdatedRef.current = onProgressUpdated;
   const onProgressClearedRef = useRef(onProgressCleared);
@@ -162,7 +215,7 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
     }
   }, []);
 
-  // Refs for latest state inside DOM audio event callbacks
+  // Refs for latest state inside DOM audio & Media Session callbacks
   const projectRef = useRef<BookProject | null>(null);
   const chaptersRef = useRef<Recording[]>([]);
   const currentIndexRef = useRef<number>(-1);
@@ -174,6 +227,12 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
   currentIndexRef.current = currentIndex;
   sleepModeRef.current = sleepTimerMode;
   rateRef.current = playbackRate;
+
+  // Refs for Media Session action callbacks (prevents re-registering handlers on every timeupdate)
+  const togglePlayPauseRef = useRef<() => Promise<void>>(async () => {});
+  const skipByRef = useRef<(deltaSeconds: number) => void>(() => {});
+  const prevChapterRef = useRef<() => Promise<void>>(async () => {});
+  const nextChapterRef = useRef<() => Promise<void>>(async () => {});
 
   const ensureAudioElement = useCallback((): HTMLAudioElement => {
     if (!audioRef.current) {
@@ -244,7 +303,11 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
         return;
       }
       if (!proj || !rec) {
-        navigator.mediaSession.metadata = null;
+        try {
+          navigator.mediaSession.metadata = null;
+        } catch {
+          // Ignore browser quirks
+        }
         return;
       }
       try {
@@ -268,6 +331,157 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
     },
     [],
   );
+
+  const attachMediaSessionHandlers = useCallback(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return;
+    }
+    const ms = navigator.mediaSession;
+    try {
+      ms.setActionHandler('play', () => {
+        void togglePlayPauseRef.current();
+      });
+      ms.setActionHandler('pause', () => {
+        void togglePlayPauseRef.current();
+      });
+      ms.setActionHandler('seekbackward', () => skipByRef.current(-15));
+      ms.setActionHandler('seekforward', () => skipByRef.current(15));
+      ms.setActionHandler('previoustrack', () => {
+        void prevChapterRef.current();
+      });
+      ms.setActionHandler('nexttrack', () => {
+        void nextChapterRef.current();
+      });
+    } catch {
+      // Some browsers restrict specific action handlers
+    }
+  }, []);
+
+  const activatePlaybackSession = useCallback(
+    (proj: BookProject, rec: Recording, artUrl: string | null) => {
+      setPlaybackAudioSession();
+      mediaSessionActiveRef.current = true;
+      attachMediaSessionHandlers();
+      updateMediaSession(proj, rec, artUrl);
+    },
+    [attachMediaSessionHandlers, updateMediaSession],
+  );
+
+  const deactivatePlaybackSession = useCallback(() => {
+    if (!mediaSessionActiveRef.current) return;
+    mediaSessionActiveRef.current = false;
+    updateMediaSession(null, null, null);
+    setMediaSessionPlaybackState('none');
+    clearMediaSessionHandlers();
+    resetAudioSessionToAuto();
+  }, [updateMediaSession]);
+
+  const clearIdleReleaseTimer = useCallback(() => {
+    if (idleReleaseTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(idleReleaseTimerRef.current);
+      idleReleaseTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Releases iOS `audioSession`, lock-screen `mediaSession` controls/metadata,
+   * and the attached `<audio>` blob URL when playback is stopped, finished,
+   * backgrounded while paused, or idle past `PLAYER_IDLE_RELEASE_MS`.
+   * When `keepLoadedUi` is true, keeps the loaded chapter & saved position in
+   * state so tapping Play seamlessly rehydrates and resumes from the same spot.
+   */
+  const releaseIdleAudioResources = useCallback(
+    (options?: { persist?: boolean; keepLoadedUi?: boolean }) => {
+      const shouldPersist = options?.persist !== false;
+      const keepLoadedUi = options?.keepLoadedUi !== false;
+      clearIdleReleaseTimer();
+
+      const audio = audioRef.current;
+      const proj = projectRef.current;
+      const rec = chaptersRef.current[currentIndexRef.current] ?? null;
+
+      if (audio && shouldPersist && proj && rec && audio.src && !isHibernatedRef.current) {
+        const pos = Number.isFinite(audio.currentTime)
+          ? audio.currentTime
+          : currentTimeRef.current;
+        const dur =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : durationRef.current || rec.durationMs / 1000;
+        currentTimeRef.current = pos;
+        setCurrentTime(pos);
+        if (Math.abs(pos - lastSavedSecRef.current) >= 0.5) {
+          lastSavedSecRef.current = pos;
+          void persistProgress(proj.id, rec, pos, dur);
+        }
+      }
+
+      isReleasingRef.current = true;
+      try {
+        if (audio) {
+          try {
+            audio.pause();
+          } catch {
+            // Ignore pause errors
+          }
+          const hasSrcAttr =
+            typeof audio.hasAttribute === 'function'
+              ? audio.hasAttribute('src')
+              : false;
+          if (hasSrcAttr || audio.src) {
+            try {
+              if (typeof audio.removeAttribute === 'function') {
+                audio.removeAttribute('src');
+              } else {
+                audio.src = '';
+              }
+              if (typeof audio.load === 'function') {
+                audio.load();
+              }
+            } catch {
+              // Ignore media teardown quirks
+            }
+          }
+        }
+      } finally {
+        isReleasingRef.current = false;
+      }
+
+      if (objectUrlRef.current) {
+        try {
+          URL.revokeObjectURL(objectUrlRef.current);
+        } catch {
+          // Ignore revoke errors
+        }
+        objectUrlRef.current = null;
+      }
+
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      isHibernatedRef.current = Boolean(keepLoadedUi && proj && rec);
+      deactivatePlaybackSession();
+    },
+    [clearIdleReleaseTimer, deactivatePlaybackSession, persistProgress],
+  );
+
+  const scheduleIdleReleaseTimer = useCallback(() => {
+    clearIdleReleaseTimer();
+    if (
+      typeof window === 'undefined' ||
+      isPlayingRef.current ||
+      isAutoPlayLoadingRef.current ||
+      isHibernatedRef.current ||
+      (!mediaSessionActiveRef.current && !objectUrlRef.current)
+    ) {
+      return;
+    }
+    idleReleaseTimerRef.current = window.setTimeout(() => {
+      idleReleaseTimerRef.current = null;
+      if (!isPlayingRef.current && !isAutoPlayLoadingRef.current) {
+        releaseIdleAudioResources({ persist: true, keepLoadedUi: true });
+      }
+    }, PLAYER_IDLE_RELEASE_MS);
+  }, [clearIdleReleaseTimer, releaseIdleAudioResources]);
 
   const loadCoverForProject = useCallback(async (proj: BookProject) => {
     if (coverUrlRef.current) {
@@ -307,12 +521,19 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
       const rec = list[index];
       const audio = ensureAudioElement();
 
+      clearIdleReleaseTimer();
+      isHibernatedRef.current = false;
+      isAutoPlayLoadingRef.current = autoPlay;
+
       setError(null);
       setIsLoading(true);
       setProject(proj);
       setChapters(list);
       setCurrentIndex(index);
-      setDuration(rec.durationMs / 1000);
+      const initialDur = rec.durationMs / 1000;
+      durationRef.current = initialDur;
+      setDuration(initialDur);
+      currentTimeRef.current = startOffsetSec;
       setCurrentTime(startOffsetSec);
 
       let artUrl = coverUrlRef.current;
@@ -320,7 +541,6 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
         artUrl = await loadCoverForProject(proj);
         if (loadTokenRef.current !== loadToken) return;
       }
-      updateMediaSession(proj, rec, artUrl);
 
       try {
         let blob = await getRecordingBlob(rec.id);
@@ -336,7 +556,9 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
             setCurrentIndex(hydratedIdx);
             const hydratedRec = refreshed[hydratedIdx];
             if (hydratedRec.durationMs > 0) {
-              setDuration(hydratedRec.durationMs / 1000);
+              const hydratedDur = hydratedRec.durationMs / 1000;
+              durationRef.current = hydratedDur;
+              setDuration(hydratedDur);
             }
           }
           onRecordingHydratedRef.current?.(proj.id);
@@ -387,14 +609,16 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
 
         lastSavedSecRef.current = startOffsetSec;
         if (autoPlay) {
-          setPlaybackAudioSession();
+          activatePlaybackSession(proj, rec, artUrl);
           try {
             await audio.play();
             if (loadTokenRef.current !== loadToken) {
               audio.pause();
               return;
             }
+            isPlayingRef.current = true;
             setIsPlaying(true);
+            setMediaSessionPlaybackState('playing');
           } catch (playErr) {
             if (loadTokenRef.current !== loadToken) return;
             // If iOS Safari rejects a 32-bit IEEE Float WAV, transparently transcode in memory to 16-bit PCM WAV
@@ -416,10 +640,14 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
                     audio.pause();
                     return;
                   }
+                  isPlayingRef.current = true;
                   setIsPlaying(true);
+                  setMediaSessionPlaybackState('playing');
                 } catch (retryErr) {
                   if (loadTokenRef.current !== loadToken) return;
+                  isPlayingRef.current = false;
                   setIsPlaying(false);
+                  deactivatePlaybackSession();
                   if (
                     !isNotAllowedPlaybackError(retryErr) &&
                     !isAbortPlaybackError(retryErr)
@@ -428,11 +656,15 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
                   }
                 }
               } else {
+                isPlayingRef.current = false;
                 setIsPlaying(false);
+                deactivatePlaybackSession();
                 throw playErr;
               }
             } else {
+              isPlayingRef.current = false;
               setIsPlaying(false);
+              deactivatePlaybackSession();
               if (
                 !isNotAllowedPlaybackError(playErr) &&
                 !isAbortPlaybackError(playErr)
@@ -442,20 +674,32 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
             }
           }
         } else {
+          isPlayingRef.current = false;
           setIsPlaying(false);
+          deactivatePlaybackSession();
         }
         await persistProgress(proj.id, rec, startOffsetSec, rec.durationMs / 1000);
       } catch (err) {
         if (loadTokenRef.current !== loadToken) return;
+        isPlayingRef.current = false;
         setIsPlaying(false);
+        deactivatePlaybackSession();
         setError(formatPlaybackErrorMessage(err, rec));
       } finally {
         if (loadTokenRef.current === loadToken) {
+          isAutoPlayLoadingRef.current = false;
           setIsLoading(false);
         }
       }
     },
-    [ensureAudioElement, loadCoverForProject, persistProgress, updateMediaSession],
+    [
+      activatePlaybackSession,
+      clearIdleReleaseTimer,
+      deactivatePlaybackSession,
+      ensureAudioElement,
+      loadCoverForProject,
+      persistProgress,
+    ],
   );
 
   const playBook = useCallback(
@@ -501,82 +745,160 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
       if (idx < 0) return;
       if (expand) requestExpandPlayer();
 
-      // If tapping currently loaded chapter, just toggle play/pause
+      // If tapping currently loaded chapter, toggle play/pause (or rehydrate if hibernated)
       if (
         projectRef.current?.id === proj.id &&
-        chaptersRef.current[currentIndexRef.current]?.id === recordingId &&
-        audioRef.current?.src
+        chaptersRef.current[currentIndexRef.current]?.id === recordingId
       ) {
-        if (audioRef.current.paused) {
-          await audioRef.current.play().catch(() => {});
-          setIsPlaying(true);
-        } else {
-          audioRef.current.pause();
-          setIsPlaying(false);
+        const audio = audioRef.current;
+        if (audio && audio.src && !isHibernatedRef.current) {
+          if (audio.paused) {
+            clearIdleReleaseTimer();
+            activatePlaybackSession(proj, list[idx], coverUrlRef.current);
+            try {
+              await audio.play();
+              isPlayingRef.current = true;
+              setIsPlaying(true);
+              setMediaSessionPlaybackState('playing');
+            } catch {
+              isPlayingRef.current = false;
+              setIsPlaying(false);
+              deactivatePlaybackSession();
+            }
+          } else {
+            audio.pause();
+            isPlayingRef.current = false;
+            setIsPlaying(false);
+            setMediaSessionPlaybackState('paused');
+            scheduleIdleReleaseTimer();
+          }
+          return;
         }
+
+        // Hibernated paused chapter: rehydrate & resume from exact saved timestamp
+        const recDur = durationRef.current || list[idx].durationMs / 1000;
+        const endMargin = Math.min(1.5, recDur * 0.1);
+        const resumeSec =
+          currentTimeRef.current > 0 &&
+          currentTimeRef.current < Math.max(0, recDur - endMargin)
+            ? currentTimeRef.current
+            : 0;
+        setPlaybackAudioSession();
+        await loadAndPlayIndex(proj, list, idx, resumeSec, true);
         return;
       }
 
+      setPlaybackAudioSession();
       await loadAndPlayIndex(proj, list, idx, 0, true);
     },
-    [loadAndPlayIndex],
+    [
+      activatePlaybackSession,
+      clearIdleReleaseTimer,
+      deactivatePlaybackSession,
+      loadAndPlayIndex,
+      requestExpandPlayer,
+      scheduleIdleReleaseTimer,
+    ],
   );
 
   const togglePlayPause = useCallback(async () => {
+    const proj = projectRef.current;
+    const list = chaptersRef.current;
+    const idx = currentIndexRef.current;
+    const rec = list[idx];
+    if (!proj || !rec) return;
+
     const audio = audioRef.current;
-    if (!audio || !audio.src) return;
+    // If audio element was detached during idle/background hibernation, rehydrate transparently
+    if (!audio || !audio.src || isHibernatedRef.current) {
+      const recDur = durationRef.current || rec.durationMs / 1000;
+      const endMargin = Math.min(1.5, recDur * 0.1);
+      const resumeSec =
+        currentTimeRef.current > 0 &&
+        currentTimeRef.current < Math.max(0, recDur - endMargin)
+          ? currentTimeRef.current
+          : 0;
+      setPlaybackAudioSession();
+      await loadAndPlayIndex(proj, list, idx, resumeSec, true);
+      return;
+    }
+
     audio.volume = 1;
     if (audio.paused) {
+      clearIdleReleaseTimer();
+      activatePlaybackSession(proj, rec, coverUrlRef.current);
       try {
         await audio.play();
         setError(null);
+        isPlayingRef.current = true;
         setIsPlaying(true);
+        setMediaSessionPlaybackState('playing');
       } catch (err) {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        deactivatePlaybackSession();
         if (isAbortPlaybackError(err)) {
-          setIsPlaying(false);
           return;
         }
-        const activeRec = chaptersRef.current[currentIndexRef.current];
         setError(
-          activeRec
-            ? formatPlaybackErrorMessage(err, activeRec)
-            : err instanceof Error
-              ? err.message
-              : 'Playback failed',
+          formatPlaybackErrorMessage(err, rec),
         );
       }
     } else {
       audio.pause();
+      isPlayingRef.current = false;
       setIsPlaying(false);
-      const proj = projectRef.current;
-      const rec = chaptersRef.current[currentIndexRef.current];
-      if (proj && rec) {
-        void persistProgress(proj.id, rec, audio.currentTime, audio.duration || rec.durationMs / 1000);
-      }
+      setMediaSessionPlaybackState('paused');
+      const pos = Number.isFinite(audio.currentTime)
+        ? audio.currentTime
+        : currentTimeRef.current;
+      currentTimeRef.current = pos;
+      lastSavedSecRef.current = pos;
+      void persistProgress(proj.id, rec, pos, audio.duration || rec.durationMs / 1000);
+      scheduleIdleReleaseTimer();
     }
-  }, [persistProgress]);
+  }, [
+    activatePlaybackSession,
+    clearIdleReleaseTimer,
+    deactivatePlaybackSession,
+    loadAndPlayIndex,
+    persistProgress,
+    scheduleIdleReleaseTimer,
+  ]);
 
   const seek = useCallback((seconds: number) => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio && !projectRef.current) return;
     const safeSec = Number.isFinite(seconds) ? seconds : 0;
-    const maxDur = Number.isFinite(audio.duration) ? audio.duration : duration;
+    const maxDur =
+      audio && !isHibernatedRef.current && Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : durationRef.current;
     const clamped = Math.max(0, Math.min(safeSec, Math.max(0, maxDur)));
-    try {
-      audio.currentTime = clamped;
-    } catch {
-      // Ignore if media not ready
+    if (audio && !isHibernatedRef.current && audio.src) {
+      try {
+        audio.currentTime = clamped;
+      } catch {
+        // Ignore if media not ready
+      }
     }
+    currentTimeRef.current = clamped;
     setCurrentTime(clamped);
-  }, [duration]);
+    if (!isPlayingRef.current && !isHibernatedRef.current && mediaSessionActiveRef.current) {
+      scheduleIdleReleaseTimer();
+    }
+  }, [scheduleIdleReleaseTimer]);
 
   const skipBy = useCallback(
     (deltaSeconds: number) => {
       const audio = audioRef.current;
-      const now = audio ? audio.currentTime : currentTime;
+      const now =
+        audio && !isHibernatedRef.current && audio.src
+          ? audio.currentTime
+          : currentTimeRef.current;
       seek(now + deltaSeconds);
     },
-    [currentTime, seek],
+    [seek],
   );
 
   const nextChapter = useCallback(async () => {
@@ -594,7 +916,11 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
     const audio = audioRef.current;
     if (!proj || idx < 0) return;
     // Standard audiobook behavior: if > 3s into chapter, restart chapter; otherwise go previous
-    if (audio && audio.currentTime > 3) {
+    const pos =
+      audio && !isHibernatedRef.current && audio.src
+        ? audio.currentTime
+        : currentTimeRef.current;
+    if (pos > 3) {
       seek(0);
       return;
     }
@@ -604,6 +930,11 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
       seek(0);
     }
   }, [loadAndPlayIndex, seek]);
+
+  togglePlayPauseRef.current = togglePlayPause;
+  skipByRef.current = skipBy;
+  prevChapterRef.current = prevChapter;
+  nextChapterRef.current = nextChapter;
 
   const setPlaybackRate = useCallback((rate: PlaybackSpeed) => {
     setPlaybackRateState(rate);
@@ -652,59 +983,53 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
 
         if (remaining <= 0) {
           loadTokenRef.current += 1;
+          isAutoPlayLoadingRef.current = false;
           clearSleepInterval();
           setSleepTimerModeState('off');
           setSleepSecondsLeft(null);
           if (audioRef.current) {
-            audioRef.current.pause();
             audioRef.current.volume = 1;
           }
-          setIsPlaying(false);
+          // Release iOS audioSession + lock-screen mediaSession so bedtime timers
+          // never leave a background audio session alive overnight.
+          releaseIdleAudioResources({ persist: true, keepLoadedUi: true });
         }
       }, 1000);
     },
-    [clearSleepInterval],
+    [clearSleepInterval, releaseIdleAudioResources],
   );
 
   const pauseForRecording = useCallback(() => {
     loadTokenRef.current += 1;
-    const audio = audioRef.current;
-    if (audio && !audio.paused) {
-      audio.pause();
-      setIsPlaying(false);
+    isAutoPlayLoadingRef.current = false;
+    clearSleepInterval();
+    if (mediaSessionActiveRef.current || objectUrlRef.current || isPlayingRef.current) {
+      releaseIdleAudioResources({ persist: true, keepLoadedUi: true });
     }
     setLocalExpanded(false);
-  }, []);
+  }, [clearSleepInterval, releaseIdleAudioResources]);
 
   const closePlayer = useCallback(() => {
     loadTokenRef.current += 1;
+    isAutoPlayLoadingRef.current = false;
     clearSleepInterval();
-    const audio = audioRef.current;
-    if (audio) {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
-    }
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
-      objectUrlRef.current = null;
-    }
+    releaseIdleAudioResources({ persist: false, keepLoadedUi: false });
     setProject(null);
     setChapters([]);
     setCurrentIndex(-1);
-    setIsPlaying(false);
     setIsLoading(false);
+    currentTimeRef.current = 0;
+    durationRef.current = 0;
     setCurrentTime(0);
     setDuration(0);
     setLocalExpanded(false);
     setSleepTimerModeState('off');
     setSleepSecondsLeft(null);
     setError(null);
-    updateMediaSession(null, null, null);
     if (navRef.current?.overlays.some((o) => o.kind === 'player')) {
       navRef.current.closeOverlay('player');
     }
-  }, [clearSleepInterval, updateMediaSession]);
+  }, [clearSleepInterval, releaseIdleAudioResources]);
 
   const clearSavedProgress = useCallback(
     async (projId: string) => {
@@ -746,7 +1071,10 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
       const nextIdx = updated.findIndex((r) => r.id === currentRecId);
       if (nextIdx >= 0) {
         setCurrentIndex(nextIdx);
-        updateMediaSession(latestProj, updated[nextIdx], artUrl);
+        // Only refresh lock-screen metadata when an audio session is actually active
+        if (mediaSessionActiveRef.current) {
+          updateMediaSession(latestProj, updated[nextIdx], artUrl);
+        }
       } else {
         closePlayer();
       }
@@ -758,6 +1086,8 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
     const audio = ensureAudioElement();
 
     const onTimeUpdate = () => {
+      if (isReleasingRef.current || isHibernatedRef.current) return;
+      currentTimeRef.current = audio.currentTime;
       setCurrentTime(audio.currentTime);
       if (audio.ended) return;
       const proj = projectRef.current;
@@ -775,12 +1105,28 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
 
     const onLoadedMetadata = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        durationRef.current = audio.duration;
         setDuration(audio.duration);
       }
     };
 
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const onPlay = () => {
+      if (isReleasingRef.current) return;
+      clearIdleReleaseTimer();
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      setMediaSessionPlaybackState('playing');
+    };
+
+    const onPause = () => {
+      if (isReleasingRef.current) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      if (!audio.ended && !isAutoPlayLoadingRef.current) {
+        setMediaSessionPlaybackState('paused');
+        scheduleIdleReleaseTimer();
+      }
+    };
 
     const onEnded = () => {
       const proj = projectRef.current;
@@ -805,9 +1151,10 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
 
       if (sleepModeRef.current === 'end_of_chapter') {
         loadTokenRef.current += 1;
+        isAutoPlayLoadingRef.current = false;
         setSleepTimerModeState('off');
         setSleepSecondsLeft(null);
-        setIsPlaying(false);
+        releaseIdleAudioResources({ persist: false, keepLoadedUi: true });
         return;
       }
 
@@ -815,7 +1162,8 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
         void loadAndPlayIndex(proj, list, idx + 1, 0, true);
       } else {
         loadTokenRef.current += 1;
-        setIsPlaying(false);
+        isAutoPlayLoadingRef.current = false;
+        releaseIdleAudioResources({ persist: false, keepLoadedUi: true });
       }
     };
 
@@ -832,42 +1180,55 @@ export const PlayerProvider: React.FC<PlayerProviderProps> = ({
       audio.removeEventListener('pause', onPause);
       audio.removeEventListener('ended', onEnded);
     };
-  }, [clearProgress, ensureAudioElement, loadAndPlayIndex, persistProgress]);
+  }, [
+    clearIdleReleaseTimer,
+    clearProgress,
+    ensureAudioElement,
+    loadAndPlayIndex,
+    persistProgress,
+    releaseIdleAudioResources,
+    scheduleIdleReleaseTimer,
+  ]);
 
-  // Wire OS Lock Screen / Headphone Media Session controls
+  // Immediately release idle/paused audio & media session when backgrounding the PWA
+  // (never interrupts active lock-screen audiobook listening or an in-flight Play tap).
   useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+    if (typeof document === 'undefined' && typeof window === 'undefined') {
       return;
     }
-    const ms = navigator.mediaSession;
-    try {
-      ms.setActionHandler('play', () => {
-        void togglePlayPause();
-      });
-      ms.setActionHandler('pause', () => {
-        void togglePlayPause();
-      });
-      ms.setActionHandler('seekbackward', () => skipBy(-15));
-      ms.setActionHandler('seekforward', () => skipBy(15));
-      ms.setActionHandler('previoustrack', () => {
-        void prevChapter();
-      });
-      ms.setActionHandler('nexttrack', () => {
-        void nextChapter();
-      });
-    } catch {
-      // Some browsers restrict specific action handlers
-    }
-  }, [nextChapter, prevChapter, skipBy, togglePlayPause]);
+    const releaseIfBackgroundIdle = () => {
+      if (isPlayingRef.current || isAutoPlayLoadingRef.current) {
+        return;
+      }
+      if (mediaSessionActiveRef.current || objectUrlRef.current) {
+        releaseIdleAudioResources({ persist: true, keepLoadedUi: true });
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        releaseIfBackgroundIdle();
+      }
+    };
+    document?.addEventListener('visibilitychange', onVisibilityChange);
+    window?.addEventListener('pagehide', releaseIfBackgroundIdle);
+    return () => {
+      document?.removeEventListener('visibilitychange', onVisibilityChange);
+      window?.removeEventListener('pagehide', releaseIfBackgroundIdle);
+    };
+  }, [releaseIdleAudioResources]);
 
-  // Cleanup URLs & timers on unmount
+  // Cleanup URLs, timers & OS audio/media sessions on unmount
   useEffect(() => {
     return () => {
       clearSleepInterval();
-      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
-      if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
+      clearIdleReleaseTimer();
+      releaseIdleAudioResources({ persist: false, keepLoadedUi: false });
+      if (coverUrlRef.current) {
+        URL.revokeObjectURL(coverUrlRef.current);
+        coverUrlRef.current = null;
+      }
     };
-  }, [clearSleepInterval]);
+  }, [clearIdleReleaseTimer, clearSleepInterval, releaseIdleAudioResources]);
 
   const currentRecording =
     currentIndex >= 0 && currentIndex < chapters.length

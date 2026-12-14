@@ -26,6 +26,19 @@ export class AbComparePlayer {
   private pausedOffsetSec = 0;
   private durationSec = 0;
   private playToken = 0;
+  private visibilityHandler: (() => void) | null = null;
+
+  constructor() {
+    if (typeof document !== 'undefined') {
+      this.visibilityHandler = () => {
+        if (document.visibilityState === 'hidden') {
+          this.pause();
+          this.suspendContextIfIdle();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
+  }
 
   private ensureContext(sampleRate?: number): AudioContext {
     if (this.ctx && this.ctx.state !== 'closed') {
@@ -41,6 +54,17 @@ export class AbComparePlayer {
       this.ctx = new Ctor();
     }
     return this.ctx;
+  }
+
+  private suspendContextIfIdle(): void {
+    if (this.isPlaying) return;
+    if (
+      this.ctx &&
+      this.ctx.state === 'running' &&
+      typeof this.ctx.suspend === 'function'
+    ) {
+      void this.ctx.suspend().catch(() => {});
+    }
   }
 
   private pcmToAudioBuffer(ctx: AudioContext, pcm: DecodedPcmAudio): AudioBuffer {
@@ -64,6 +88,7 @@ export class AbComparePlayer {
     );
     this.pausedOffsetSec = 0;
     this.activeSlot = null;
+    this.suspendContextIfIdle();
   }
 
   getDurationSec(): number {
@@ -148,6 +173,7 @@ export class AbComparePlayer {
         this.isPlaying = false;
         this.pausedOffsetSec = 0;
         this.teardownSource();
+        this.suspendContextIfIdle();
       }
     };
 
@@ -169,10 +195,14 @@ export class AbComparePlayer {
 
   pause(): void {
     this.playToken += 1;
-    if (!this.isPlaying) return;
+    if (!this.isPlaying) {
+      this.suspendContextIfIdle();
+      return;
+    }
     this.pausedOffsetSec = this.getCurrentTimeSec();
     this.isPlaying = false;
     this.teardownSource();
+    this.suspendContextIfIdle();
   }
 
   stop(): void {
@@ -181,6 +211,7 @@ export class AbComparePlayer {
     this.pausedOffsetSec = 0;
     this.activeSlot = null;
     this.teardownSource();
+    this.suspendContextIfIdle();
   }
 
   private teardownSource(): void {
@@ -205,6 +236,10 @@ export class AbComparePlayer {
   }
 
   dispose(): void {
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     this.stop();
     if (this.ctx) {
       const ctx = this.ctx;

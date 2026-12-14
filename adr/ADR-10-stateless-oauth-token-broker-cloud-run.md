@@ -39,6 +39,7 @@ Introduce an optional, **stateless Google Cloud Run OAuth Token Broker** in [`au
 3. **Strict origin allowlist**: Every non-health endpoint in `auth-broker/` enforces `ALLOWED_ORIGINS` on both CORS preflight and `POST` requests (rejecting missing/unknown origins with HTTP `403`).
 4. **Deduplicated silent refresh + transparent 401 retry**: Concurrent callers share one in-flight `/auth/refresh` request; Drive sync/downloads retry once on `401` after silent refresh before marking a session expired; transient offline/network errors never discard `encryptedRefreshToken`.
 5. **Graceful zero-infra parity**: StoryTape must remain 100% functional without `VITE_GOOGLE_AUTH_BROKER_URL` via `localStorage`-persisted GIS tokens and 1-tap `prompt: ''` + `login_hint` reconnect.
+6. **Zero hidden background timer wakes**: Proactive pre-expiry refresh timers and automatic `online` refreshes in `GoogleAuthManager` are paused/skipped while `document.visibilityState === 'hidden'`, refreshing seamlessly on `visibilitychange` → `'visible'` or on-demand via `ensureValidAccessToken()` so backgrounded mobile PWAs incur zero idle network or JS wakeups.
 
 ## Consequences & Trade-offs
 - **Pros:** Users stay signed in to Google Drive indefinitely across every PWA update, restart, and multi-week gap with zero re-login prompts; zero database maintenance; stays within Google Cloud Run's free tier in the same GCP project already used for OAuth; zero audio privacy compromise; clean fallback when unconfigured.

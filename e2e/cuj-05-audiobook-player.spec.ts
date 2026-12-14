@@ -434,4 +434,170 @@ test.describe('CUJ-05: Minimalistic Audiobook Player, Mini-Player, Speed, Sleep 
     await expect(page.getByTestId('book-card-book-finish')).toBeVisible();
     await expect(continueCard).toHaveCount(0);
   });
+
+  test('releases audioSession and MediaSession on background/pagehide when paused while preserving active playback and seamless resume', async ({
+    page,
+  }) => {
+    const wavBlob = encodeWav([new Float32Array(24000 * 8).fill(0.02)], 24000, 16);
+    const wavBytes = Array.from(new Uint8Array(await wavBlob.arrayBuffer()));
+
+    // Stub Safari's navigator.audioSession so Chromium E2E verifies exact iOS session transitions
+    await page.addInitScript(() => {
+      let currentType = 'auto';
+      const listeners = new Map<string, Set<() => void>>();
+      if (!('audioSession' in navigator)) {
+        Object.defineProperty(navigator, 'audioSession', {
+          configurable: true,
+          value: {
+            get type() {
+              return currentType;
+            },
+            set type(next: string) {
+              currentType = next;
+            },
+            state: 'active',
+            addEventListener(evt: string, fn: () => void) {
+              const set = listeners.get(evt) ?? new Set();
+              set.add(fn);
+              listeners.set(evt, set);
+            },
+            removeEventListener(evt: string, fn: () => void) {
+              listeners.get(evt)?.delete(fn);
+            },
+          },
+        });
+      }
+    });
+
+    await page.goto('./');
+    await expect(page.locator('#open-settings-btn')).toBeVisible();
+
+    await page.evaluate(async (bytes) => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('storytape-db');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const now = Date.now();
+      const tx = db.transaction(['projects', 'recordings', 'recordingBlobs'], 'readwrite');
+      tx.objectStore('projects').put({
+        id: 'book-idle-sleep',
+        title: 'Sleepy Owl',
+        author: 'Bedtime Tales',
+        narrator: 'Mom',
+        dedicatedTo: '',
+        description: '',
+        language: 'English',
+        tags: [],
+        coverColor: '#2c4257',
+        hasCover: false,
+        syncStatus: 'local_only',
+        createdAt: now,
+        updatedAt: now,
+      });
+      tx.objectStore('recordings').put({
+        id: 'rec-idle-sleep-1',
+        projectId: 'book-idle-sleep',
+        name: 'Chapter 1: Starlight',
+        notes: '',
+        orderIndex: 0,
+        durationMs: 8000,
+        mimeType: 'audio/wav',
+        extension: 'wav',
+        sampleRate: 24000,
+        bitrateKbps: 384,
+        channels: 1,
+        fileSizeBytes: bytes.length,
+        peaks: [0.2, 0.3, 0.25, 0.35],
+        recordedBy: 'Mom',
+        syncStatus: 'local_only',
+        createdAt: now,
+        updatedAt: now,
+      });
+      tx.objectStore('recordingBlobs').put(
+        { buffer: new Uint8Array(bytes).buffer, type: 'audio/wav' },
+        'rec-idle-sleep-1',
+      );
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, wavBytes);
+
+    await page.reload();
+    await page.getByTestId('book-card-book-idle-sleep').click();
+
+    const readSessionState = () =>
+      page.evaluate(() => {
+        const nav = navigator as unknown as {
+          audioSession?: { type: string };
+          mediaSession?: {
+            playbackState: string;
+            metadata: { title?: string } | null;
+          };
+        };
+        return {
+          audioSessionType: nav.audioSession?.type ?? null,
+          mediaPlaybackState: nav.mediaSession?.playbackState ?? null,
+          metadataTitle: nav.mediaSession?.metadata?.title ?? null,
+        };
+      });
+
+    // 1. Start playing -> audioSession enters 'playback' and MediaSession is active
+    await page.getByRole('button', { name: /Play Chapter 1: Starlight/i }).click();
+    const miniPlayer = page.getByTestId('mini-player-bar');
+    await expect(miniPlayer).toBeVisible();
+    await expect(miniPlayer.getByLabel('Pause audiobook')).toBeVisible();
+    await expect.poll(readSessionState).toEqual({
+      audioSessionType: 'playback',
+      mediaPlaybackState: 'playing',
+      metadataTitle: 'Chapter 1: Starlight',
+    });
+
+    // 2. Backgrounding (`pagehide`) while actively playing MUST NOT stop bedtime listening
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    await expect(miniPlayer.getByLabel('Pause audiobook')).toBeVisible();
+    await expect.poll(readSessionState).toEqual({
+      audioSessionType: 'playback',
+      mediaPlaybackState: 'playing',
+      metadataTitle: 'Chapter 1: Starlight',
+    });
+
+    // 3. Pause via MiniPlayerBar, then background (`pagehide`) -> OS audio & MediaSession fully released
+    await miniPlayer.getByLabel('Pause audiobook').click();
+    await expect(miniPlayer.getByLabel('Play audiobook')).toBeVisible();
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    await expect.poll(readSessionState).toEqual({
+      audioSessionType: 'auto',
+      mediaPlaybackState: 'none',
+      metadataTitle: null,
+    });
+    // MiniPlayerBar stays mounted in hibernated state so user can tap Play directly
+    await expect(miniPlayer).toBeVisible();
+    await expect(miniPlayer.getByLabel('Play audiobook')).toBeVisible();
+
+    // 4. Tapping Play on the hibernated MiniPlayerBar rehydrates blob and resumes cleanly
+    await miniPlayer.getByLabel('Play audiobook').click();
+    await expect(miniPlayer.getByLabel('Pause audiobook')).toBeVisible();
+    await expect.poll(readSessionState).toEqual({
+      audioSessionType: 'playback',
+      mediaPlaybackState: 'playing',
+      metadataTitle: 'Chapter 1: Starlight',
+    });
+
+    // 5. Closing the player releases audioSession & MediaSession cleanly
+    await page.getByLabel('Close player').click();
+    await expect(miniPlayer).toBeHidden();
+    await expect.poll(readSessionState).toEqual({
+      audioSessionType: 'auto',
+      mediaPlaybackState: 'none',
+      metadataTitle: null,
+    });
+  });
 });
